@@ -1,10 +1,12 @@
 import { Router, Request, Response } from 'express';
 import { Pool } from 'pg';
 import { GateEventService, GateEventType } from '../services/gateEvent.service';
+import { createWebhookAuthMiddleware } from '../middleware/auth';
 
 export function createGateRouter(pool: Pool): Router {
   const router = Router();
   const gateService = new GateEventService(pool);
+  const webhookAuth = createWebhookAuthMiddleware();
 
   const USSD_MENU_MAP: Record<string, { eventType: GateEventType; label: string }> = {
     '1': { eventType: 'GATE_ARRIVAL', label: 'Gate Arrival' },
@@ -13,7 +15,7 @@ export function createGateRouter(pool: Pool): Router {
     '4': { eventType: 'GATE_CLOSED_OR_REJECTED', label: 'Gate Closed / Empty Rejected' },
   };
 
-  router.post('/webhooks/ussd', async (req: Request, res: Response) => {
+  router.post('/webhooks/ussd', webhookAuth, async (req: Request, res: Response) => {
     try {
       const sessionId = String(req.body.sessionId ?? '').trim();
       const phoneNumber = String(req.body.phoneNumber ?? '').trim();
@@ -100,7 +102,7 @@ export function createGateRouter(pool: Pool): Router {
     }
   });
 
-  router.post('/api/gate-events/qr', async (req: Request, res: Response) => {
+  router.post('/api/gate-events/qr', webhookAuth, async (req: Request, res: Response) => {
     try {
       const token = String(req.body.token ?? '').trim();
       const eventType = req.body.eventType as GateEventType;
