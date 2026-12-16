@@ -1,0 +1,354 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { AddressInfo } from 'node:net';
+import express from 'express';
+import { Pool } from 'pg';
+import IORedis from 'ioredis';
+import { createGateRouter } from '../routes/gate.routes';
+import { createIngestionRouter } from '../routes/ingestion.routes';
+import { createDashboardRouter } from '../routes/dashboard.routes';
+import {
+  createIngestionQueue,
+  startDocumentIngestionWorker,
+} from '../workers/documentIngestion.worker';
+import {
+  createAlertsQueue,
+  startAlertsWorker,
+} from '../workers/alerts.worker';
+import {
+  createDisputeQueue,
+  startDisputePacketWorker,
+} from '../workers/disputePacket.worker';
+import {
+  DocumentExtractorAdapter,
+  ExtractedDocFields,
+} from '../services/documentIngestion.service';
+import { NotificationSender } from '../services/alerts.service';
+import { ObjectStorageAdapter } from '../services/disputePacket.service';
+
+const DATABASE_URL = process.env.DATABASE_URL ?? '';
+const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
+
+const TINY_PDF_BASE64 = Buffer.from(
+  `%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj
+xref
+0 4
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+trailer << /Size 4 /Root 1 0 R >>
+startxref
+190
+%%EOF`,
+  'utf8'
+).toString('base64');
+
+async function waitFor<T>(
+  fn: () => Promise<T | null | undefined>,
+  timeoutMs = 8000,
+  intervalMs = 150
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await fn();
+    if (val !== null && val !== undefined) {
+      return val;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for async worker result.`);
+}
+
+test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSRA-2022 Packet -> Dashboard', async (t) => {
+  assert.ok(DATABASE_URL, 'DATABASE_URL must be set for full integration tests.');
+
+  const pool = new Pool({ connectionString: DATABASE_URL, max: 15 });
+  const redisQueue = new IORedis(REDIS_URL, { maxRetriesPerRequest: null });
+  const redisWorker = new IORedis(REDIS_URL, { maxRetriesPerRequest: null });
+
+  const sentSms: Array<{ to: string; body: string }> = [];
+  const sentEmails: Array<{ to: string; subject: string; body: string }> = [];
+  const uploadedObjects = new Map<string, { bytesLength: number; mimeType?: string }>();
+
+  const storage: ObjectStorageAdapter & {
+    uploadFile: (key: string, bytes: Buffer, mimeType: string) => Promise<string>;
+  } = {
+    async uploadFile(key, bytes, mimeType) {
+      uploadedObjects.set(key, { bytesLength: bytes.length, mimeType });
+      return `https://mock-storage.dockguard.local/${key}`;
+    },
+    async uploadPdf(key, bytes) {
+      uploadedObjects.set(key, { bytesLength: bytes.byteLength, mimeType: 'application/pdf' });
+      return `https://mock-storage.dockguard.local/${key}`;
+    },
+  };
+
+  const sender: NotificationSender = {
+    async sendSms(toPhone, body) {
+      sentSms.push({ to: toPhone, body });
+    },
+    async sendEmail(toEmail, subject, body) {
+      sentEmails.push({ to: toEmail, subject, body });
+    },
+  };
+
+  const runId = crypto.randomBytes(4).toString('hex');
+  const fleetSlug = `integ-fleet-${runId}`;
+  const driverPhone = `+1713555${Math.floor(1000 + Math.random() * 8999)}`;
+  const containerNumber = `CMAU${Math.floor(1000000 + Math.random() * 8999999)}`;
+  const lfdSoon = new Date(Date.now() + 14 * 60 * 60 * 1000).toISOString();
+
+  const extractor: DocumentExtractorAdapter = {
+    async extractFromUrl(_url, context) {
+      const subj = context.subject ?? '';
+      if (subj.includes('DO_CAPTURE')) {
+        const fields: ExtractedDocFields = {
+          docType: 'DELIVERY_ORDER',
+          confidenceScore: 0.96,
+          containerNumber,
+          carrier: 'CMA CGM',
+          terminal: 'Barbours Cut',
+          lfdAt: lfdSoon,
+          customsHold: false,
+          holdNotes: null,
+          bolNumber: `BOL-${runId}`,
+          doNumber: `DO-${runId}`,
+        };
+        return fields;
+      }
+
+      if (subj.includes('CARRIER_INVOICE_OSRA')) {
+        const lastChargeAt = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString();
+        const issuedAt = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString();
+        return {
+          docType: 'CARRIER_INVOICE',
+          confidenceScore: 0.98,
+          containerNumber,
+          carrier: 'CMA CGM',
+          terminal: 'Barbours Cut',
+          lfdAt: lfdSoon,
+          customsHold: false,
+          holdNotes: null,
+          bolNumber: `BOL-${runId}`,
+          doNumber: `DO-${runId}`,
+          invoiceNumber: `INV-${runId}`,
+          billingParty: 'CMA CGM America LLC',
+          chargeType: 'DETENTION_PER_DIEM',
+          billedAmountUsd: 1850,
+          invoiceIssuedAt: issuedAt,
+          lastChargeIncurredAt: lastChargeAt,
+          billedDates: ['2026-11-04', '2026-11-05'],
+          invoiceMetadata: {
+            container_number: containerNumber,
+            daily_rate: 250,
+          },
+        };
+      }
+
+      return {
+        docType: 'UNKNOWN',
+        confidenceScore: 0.2,
+        containerNumber: null,
+        carrier: null,
+        terminal: null,
+        lfdAt: null,
+        customsHold: false,
+        holdNotes: null,
+        bolNumber: null,
+        doNumber: null,
+      };
+    },
+  };
+
+  const ingestionQueue = createIngestionQueue(redisQueue);
+  const alertsQueue = createAlertsQueue(redisQueue);
+  const disputeQueue = createDisputeQueue(redisQueue);
+
+  const ingestionWorker = startDocumentIngestionWorker(pool, redisWorker, extractor, disputeQueue);
+  const alertsWorker = startAlertsWorker(pool, redisWorker, sender);
+  const disputeWorker = startDisputePacketWorker(pool, redisWorker, storage);
+
+  const app = express();
+  app.use(express.json({ limit: '25mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+  app.use('/', createGateRouter(pool));
+  app.use('/', createIngestionRouter(pool, storage, ingestionQueue));
+  app.use('/', createDashboardRouter(pool));
+
+  const server = app.listen(0);
+  const address = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  let fleetId = '';
+
+  t.after(async () => {
+    server.close();
+    await Promise.all([
+      ingestionWorker.close(),
+      alertsWorker.close(),
+      disputeWorker.close(),
+    ]);
+    await Promise.all([
+      ingestionQueue.close(),
+      alertsQueue.close(),
+      disputeQueue.close(),
+    ]);
+    if (fleetId) {
+      await pool.query(`DELETE FROM alert_deliveries WHERE fleet_id = $1`, [fleetId]);
+      await pool.query(`DELETE FROM fleets WHERE id = $1`, [fleetId]);
+    }
+    await pool.end();
+    await redisQueue.quit();
+    await redisWorker.quit();
+  });
+
+  const fleetRes = await pool.query<{ id: string }>(
+    `INSERT INTO fleets (slug, name, dispatcher_email, dispatcher_phone)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id`,
+    [fleetSlug, `Integration Drayage ${runId}`, `ops-${runId}@drayage.test`, '+17135550100']
+  );
+  fleetId = fleetRes.rows[0].id;
+
+  const emailRes = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messageId: `msg-do-${runId}`,
+      toAddress: `dispatch@${fleetSlug}.dockguard.ai`,
+      fromEmail: 'broker@shipper.test',
+      subject: `DO_CAPTURE ${containerNumber}`,
+      pdfBase64: TINY_PDF_BASE64,
+      filename: 'do.pdf',
+    }),
+  });
+  assert.equal(emailRes.status, 202);
+
+  const createdContainer = await waitFor(async () => {
+    const r = await pool.query<{ id: string; qr_token: string; terminal: string }>(
+      `SELECT id, qr_token, terminal FROM containers WHERE fleet_id = $1 AND container_number = $2`,
+      [fleetId, containerNumber]
+    );
+    return r.rows[0] ?? null;
+  });
+
+  await pool.query(
+    `UPDATE containers
+     SET assigned_driver_phone = $1,
+         is_empty_return = TRUE,
+         daily_rate_usd = 250.00
+     WHERE id = $2`,
+    [driverPhone, createdContainer.id]
+  );
+
+  const ussdRes = await fetch(`${baseUrl}/webhooks/ussd`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: `ussd-sess-${runId}`,
+      phoneNumber: driverPhone,
+      text: '1',
+    }),
+  });
+  assert.equal(ussdRes.status, 200);
+  assert.match(await ussdRes.text(), /^END Logged: Gate Arrival/);
+
+  const qrRes = await fetch(`${baseUrl}/api/gate-events/qr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      token: createdContainer.qr_token,
+      eventType: 'GATE_CLOSED_OR_REJECTED',
+      gpsLat: 29.7592,
+      gpsLng: -95.0124,
+      photoUrl: 'https://mock-storage.dockguard.local/gate-closed.jpg',
+      notes: 'Barbours Cut empty return lane closed',
+      idempotencyKey: `qr-reject-${runId}`,
+    }),
+  });
+  assert.equal(qrRes.status, 200);
+  const qrJson = (await qrRes.json()) as { newStatus: string };
+  assert.equal(qrJson.newStatus, 'GATE_REJECTED');
+
+  await alertsQueue.add('morning-lfd-digest', {
+    kind: 'MORNING_LFD_DIGEST',
+    digestDateIso: `2026-12-15-${runId}`,
+  });
+
+  await alertsQueue.add('empty-return-reroute', {
+    kind: 'EMPTY_RETURN_REROUTE',
+    terminal: 'Barbours Cut',
+    carrier: 'CMA CGM',
+    rerouteTerminal: 'Bayport Empty Yard',
+    rerouteInstructions: 'Use Gate 4 with DockGuard pass',
+    closureEpoch: `closure-${runId}`,
+  });
+
+  await waitFor(async () => {
+    const r = await pool.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM alert_deliveries WHERE fleet_id = $1`,
+      [fleetId]
+    );
+    return Number(r.rows[0].count) >= 2 ? true : null;
+  });
+
+  assert.ok(sentEmails.some((e) => e.to === `ops-${runId}@drayage.test`));
+  assert.ok(sentSms.some((s) => s.to === driverPhone && s.body.includes('REROUTE ALERT')));
+
+  const invUploadRes = await fetch(`${baseUrl}/api/documents/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fleetId,
+      filename: `CARRIER_INVOICE_OSRA_${runId}.pdf`,
+      pdfBase64: TINY_PDF_BASE64,
+    }),
+  });
+  assert.equal(invUploadRes.status, 202);
+
+  const packetRow = await waitFor(async () => {
+    const r = await pool.query<{
+      id: string;
+      status: string;
+      disputed_amount_usd: string;
+      packet_pdf_url: string | null;
+      grounds: unknown[];
+    }>(
+      `SELECT id, status, disputed_amount_usd, packet_pdf_url, grounds
+       FROM dispute_packets
+       WHERE fleet_id = $1 AND container_id = $2`,
+      [fleetId, createdContainer.id]
+    );
+    return r.rows[0]?.status === 'READY' ? r.rows[0] : null;
+  });
+
+  assert.equal(Number(packetRow.disputed_amount_usd), 1850);
+  assert.ok(packetRow.packet_pdf_url);
+  assert.ok(Array.isArray(packetRow.grounds) && packetRow.grounds.length >= 2);
+  assert.ok(uploadedObjects.size >= 2);
+
+  const dashRes = await fetch(`${baseUrl}/api/fleets/${fleetId}/dashboard`);
+  assert.equal(dashRes.status, 200);
+  const dashJson = (await dashRes.json()) as {
+    summary: {
+      activeContainers: number;
+      gateRejectedContainers: number;
+      totalDisputedUsd: number;
+      pilotGuaranteeTargetUsd: number;
+      pilotGuaranteeGapUsd: number;
+    };
+    disputes: Array<{ invoiceNumber: string; disputedAmountUsd: number }>;
+  };
+
+  assert.equal(dashJson.summary.activeContainers, 1);
+  assert.equal(dashJson.summary.gateRejectedContainers, 1);
+  assert.equal(dashJson.summary.totalDisputedUsd, 1850);
+  assert.equal(dashJson.summary.pilotGuaranteeTargetUsd, 7500);
+  assert.equal(dashJson.summary.pilotGuaranteeGapUsd, 5650);
+  assert.equal(dashJson.disputes[0]?.invoiceNumber, `INV-${runId}`);
+});
