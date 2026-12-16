@@ -1,0 +1,28 @@
+{
+  "name": "austonix-dockguard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI-powered Revenue Protection and FMC OSRA-2022 Dispute Recovery Platform for drayage fleets",
+  "type": "commonjs",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "db:migrate": "psql \"$DATABASE_URL\" -f db/schema.sql",
+    "test:integration": "tsx --test src/tests/full-integration.test.ts"
+  },
+  "dependencies": {
+    "bullmq": "^6.7.14",
+    "express": "^4.21.2",
+    "ioredis": "^5.6.0",
+    "pdf-lib": "^1.17.1",
+    "pg": "^8.14.1"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.0",
+    "@types/pg": "^8.11.11",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}
