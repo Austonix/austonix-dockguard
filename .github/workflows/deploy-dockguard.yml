@@ -1,0 +1,69 @@
+name: DockGuard Build & Deploy
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - "db/schema.sql"
+      - "src/**/*.ts"
+      - ".github/workflows/deploy-dockguard.yml"
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: "Deployment environment label"
+        required: false
+        default: "production"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dockguard-deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify-and-deploy:
+    name: Build Artifact & Trigger Deployment
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.deploy_target || 'production' }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and compile dist
+        run: |
+          npx tsc --noEmit -p tsconfig.json
+          npm run build
+
+      - name: Trigger deployment webhook if configured
+        env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DOCKGUARD_DEPLOY_WEBHOOK_URL }}
+          DEPLOY_WEBHOOK_TOKEN: ${{ secrets.DOCKGUARD_DEPLOY_WEBHOOK_TOKEN }}
+        run: |
+          if [ -z "${DEPLOY_WEBHOOK_URL:-}" ]; then
+            echo "DOCKGUARD_DEPLOY_WEBHOOK_URL is not set; skipping external deploy trigger."
+            exit 0
+          fi
+
+          curl --fail --silent --show-error --request POST "$DEPLOY_WEBHOOK_URL" \
+            --header "Content-Type: application/json" \
+            --header "Authorization: Bearer ${DEPLOY_WEBHOOK_TOKEN}" \
+            --data "{\"service\":\"austonix-dockguard\",\"sha\":\"${GITHUB_SHA}\",\"ref\":\"${GITHUB_REF_NAME}\"}"

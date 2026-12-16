@@ -1,0 +1,92 @@
+name: DockGuard Full Integration Tests
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - "db/schema.sql"
+      - "src/**/*.ts"
+      - ".github/workflows/full-integration-suite.yml"
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      port_timezone:
+        description: "Port timezone for LFD schedule checks"
+        required: false
+        default: "America/Chicago"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dockguard-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    name: Postgres + Redis + BullMQ Integration
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      PORT: "3000"
+      PORT_TIMEZONE: ${{ inputs.port_timezone || 'America/Chicago' }}
+      DATABASE_URL: "postgres://dockguard:dockguard@127.0.0.1:5432/dockguard_test"
+      REDIS_URL: "redis://127.0.0.1:6379"
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: dockguard
+          POSTGRES_PASSWORD: dockguard
+          POSTGRES_DB: dockguard_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install PostgreSQL client for schema bootstrap
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y postgresql-client
+
+      - name: Apply DockGuard database schema
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
+
+      - name: Run full integration test suite
+        run: npm run test:integration

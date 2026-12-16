@@ -1,0 +1,48 @@
+name: DockGuard CI — Typecheck & Build
+
+on:
+  push:
+    branches: ["main", "develop"]
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - "src/**/*.ts"
+      - ".github/workflows/ci-build-and-typecheck.yml"
+  pull_request:
+    branches: ["main", "develop"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dockguard-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Typecheck & Compile TypeScript
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck TypeScript sources
+        run: npx tsc --noEmit -p tsconfig.json
+
+      - name: Build production bundle
+        run: npm run build
