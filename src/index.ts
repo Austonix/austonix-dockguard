@@ -4,6 +4,7 @@ import IORedis from 'ioredis';
 import { createGateRouter } from './routes/gate.routes';
 import { createIngestionRouter } from './routes/ingestion.routes';
 import { createDashboardRouter } from './routes/dashboard.routes';
+import { createAgentsRouter } from './routes/agents.routes';
 import {
   createIngestionQueue,
   startDocumentIngestionWorker,
@@ -74,6 +75,7 @@ async function bootstrap() {
   app.use('/', createGateRouter(pool));
   app.use('/', createIngestionRouter(pool, storage, ingestionQueue));
   app.use('/', createDashboardRouter(pool));
+  app.use('/', createAgentsRouter(pool, alertsQueue, disputeQueue));
 
   const server = app.listen(port, () => {
     console.log(`[Austonix DockGuard] API & workers running on port ${port}`);

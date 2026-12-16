@@ -10,6 +10,7 @@ AI-powered Revenue Protection and FMC OSRA-2022 Dispute Recovery Platform for sm
 - **Empty-return reroute alerts** when terminals close for specific carriers
 - **OSRA-2022 dispute packet generation** (46 CFR §§ 541.5, 541.6, 541.7, 545.5)
 - **LFD Risk Radar dashboard API** with pilot guarantee tracking ($7,500 ROI target)
+- **Agent tool registry** for Demurrage Dispute Concierge, Terminal Appointment Assistant, and Load Status Navigator
 
 ## Quick Start
 
@@ -34,6 +35,8 @@ npm run dev
 | POST | `/webhooks/inbound-email` | Accept forwarded DO / BOL / invoice PDFs |
 | POST | `/api/documents/upload` | Direct base64 PDF upload |
 | GET | `/api/fleets/:fleetId/dashboard` | Risk radar + disputes summary |
+| GET | `/api/agents` | List DockGuard agents + tool schemas (function-calling) |
+| POST | `/api/agents/:agentId/tools/:toolName` | Execute a tenant-scoped agent tool (`fleetId` required) |
 | GET | `/health` | Liveness / readiness |
 
 ## Pilot Commercial Model
