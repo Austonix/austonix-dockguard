@@ -2,7 +2,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE TABLE IF NOT EXISTS fleets (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  slug TEXT UNIQUE NOT NULL, -- e.g. 'acme-drayage' -> dispatch@acme-drayage.dockguard.ai
+  slug TEXT UNIQUE NOT NULL,
   name TEXT NOT NULL,
   dispatcher_email TEXT NOT NULL,
   dispatcher_phone TEXT,
@@ -13,11 +13,11 @@ CREATE TABLE IF NOT EXISTS containers (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   fleet_id UUID NOT NULL REFERENCES fleets(id) ON DELETE CASCADE,
   container_number TEXT NOT NULL,
-  terminal TEXT NOT NULL, -- e.g. 'Barbours Cut', 'Bayport'
-  carrier TEXT NOT NULL,  -- e.g. 'Maersk', 'MSC', 'CMA CGM', 'Hapag-Lloyd'
+  terminal TEXT NOT NULL,
+  carrier TEXT NOT NULL,
   qr_token TEXT UNIQUE NOT NULL,
   assigned_driver_phone TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'READY_TO_PULL', -- 'READY_TO_PULL' | 'AT_GATE' | 'PULLED' | 'RETURNED' | 'GATE_REJECTED'
+  status TEXT NOT NULL DEFAULT 'READY_TO_PULL',
   last_event_at TIMESTAMPTZ,
   lfd_at TIMESTAMPTZ,
   daily_rate_usd NUMERIC(10, 2) NOT NULL DEFAULT 225.00,
@@ -35,8 +35,8 @@ CREATE TABLE IF NOT EXISTS gate_events (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   idempotency_key TEXT UNIQUE NOT NULL,
   container_id UUID NOT NULL REFERENCES containers(id) ON DELETE CASCADE,
-  event_type TEXT NOT NULL, -- 'GATE_ARRIVAL' | 'CONTAINER_PULLED' | 'EMPTY_RETURNED' | 'GATE_CLOSED_OR_REJECTED'
-  source TEXT NOT NULL,     -- 'USSD_*384*77#' | 'QR_PASS'
+  event_type TEXT NOT NULL,
+  source TEXT NOT NULL,
   driver_phone TEXT,
   gps_lat DOUBLE PRECISION,
   gps_lng DOUBLE PRECISION,
@@ -58,13 +58,14 @@ CREATE TABLE IF NOT EXISTS terminal_return_closures (
 
 CREATE TABLE IF NOT EXISTS alert_deliveries (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  fleet_id UUID NOT NULL REFERENCES fleets(id) ON DELETE CASCADE,
-  alert_type TEXT NOT NULL, -- 'LFD_DIGEST' | 'EMPTY_RETURN_REROUTE'
-  channel TEXT NOT NULL,    -- 'SMS' | 'EMAIL'
+  idempotency_key TEXT UNIQUE NOT NULL,
+  fleet_id UUID NOT NULL,
+  container_id UUID REFERENCES containers(id) ON DELETE SET NULL,
+  alert_type TEXT NOT NULL,
   recipient TEXT NOT NULL,
-  payload JSONB NOT NULL DEFAULT '{}',
-  delivered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (fleet_id, alert_type, channel, recipient, delivered_at)
+  channel TEXT NOT NULL,
+  message_body TEXT NOT NULL,
+  sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS carrier_invoices (
@@ -73,7 +74,7 @@ CREATE TABLE IF NOT EXISTS carrier_invoices (
   container_id UUID NOT NULL REFERENCES containers(id) ON DELETE CASCADE,
   invoice_number TEXT NOT NULL,
   billing_party TEXT NOT NULL,
-  charge_type TEXT NOT NULL, -- 'DEMURRAGE' | 'DETENTION_PER_DIEM'
+  charge_type TEXT NOT NULL,
   billed_amount_usd NUMERIC(10, 2) NOT NULL,
   invoice_issued_at TIMESTAMPTZ NOT NULL,
   last_charge_incurred_at TIMESTAMPTZ NOT NULL,
@@ -89,7 +90,7 @@ CREATE TABLE IF NOT EXISTS dispute_packets (
   fleet_id UUID NOT NULL,
   container_id UUID NOT NULL REFERENCES containers(id) ON DELETE CASCADE,
   invoice_id UUID UNIQUE NOT NULL REFERENCES carrier_invoices(id) ON DELETE CASCADE,
-  status TEXT NOT NULL DEFAULT 'QUEUED', -- 'QUEUED' | 'READY' | 'SUBMITTED' | 'RECOVERED'
+  status TEXT NOT NULL DEFAULT 'QUEUED',
   disputed_amount_usd NUMERIC(10, 2) NOT NULL DEFAULT 0,
   grounds JSONB NOT NULL DEFAULT '[]',
   evidence_manifest JSONB NOT NULL DEFAULT '[]',
@@ -100,15 +101,15 @@ CREATE TABLE IF NOT EXISTS dispute_packets (
 
 CREATE TABLE IF NOT EXISTS inbound_documents (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  idempotency_key TEXT UNIQUE NOT NULL, -- e.g. email Message-ID or sha256(fileBytes)
+  idempotency_key TEXT UNIQUE NOT NULL,
   fleet_id UUID NOT NULL REFERENCES fleets(id) ON DELETE CASCADE,
-  channel TEXT NOT NULL, -- 'EMAIL_FORWARD' | 'PDF_UPLOAD'
+  channel TEXT NOT NULL,
   sender_email TEXT,
   subject TEXT,
   attachment_url TEXT NOT NULL,
   mime_type TEXT NOT NULL DEFAULT 'application/pdf',
-  doc_type TEXT NOT NULL DEFAULT 'UNKNOWN', -- 'DELIVERY_ORDER' | 'BILL_OF_LADING' | 'ARRIVAL_NOTICE' | 'CARRIER_INVOICE' | 'UNKNOWN'
-  extraction_status TEXT NOT NULL DEFAULT 'QUEUED', -- 'QUEUED' | 'EXTRACTED' | 'NEEDS_REVIEW' | 'FAILED'
+  doc_type TEXT NOT NULL DEFAULT 'UNKNOWN',
+  extraction_status TEXT NOT NULL DEFAULT 'QUEUED',
   confidence_score NUMERIC(4, 3),
   extracted_payload JSONB NOT NULL DEFAULT '{}',
   error_message TEXT,
@@ -119,9 +120,9 @@ CREATE TABLE IF NOT EXISTS inbound_documents (
 CREATE TABLE IF NOT EXISTS api_keys (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   fleet_id UUID NOT NULL REFERENCES fleets(id) ON DELETE CASCADE,
-  key_hash TEXT UNIQUE NOT NULL, -- sha256 hex of raw API key
+  key_hash TEXT UNIQUE NOT NULL,
   label TEXT,
-  actor_role TEXT NOT NULL DEFAULT 'DISPATCHER', -- 'DISPATCHER' | 'DRIVER' | 'SYSTEM'
+  actor_role TEXT NOT NULL DEFAULT 'DISPATCHER',
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_used_at TIMESTAMPTZ
