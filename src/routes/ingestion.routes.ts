@@ -93,7 +93,7 @@ export function createIngestionRouter(
       await ingestQueue.add(
         'extract-document',
         { documentId },
-        { jobId: `ingest:${documentId}` }
+        { jobId: `ingest-${documentId}` }
       );
 
       res.status(202).json({
@@ -159,7 +159,7 @@ export function createIngestionRouter(
       );
 
       const documentId = docRes.rows[0].id;
-      await ingestQueue.add('extract-document', { documentId }, { jobId: `ingest:${documentId}` });
+      await ingestQueue.add('extract-document', { documentId }, { jobId: `ingest-${documentId}` });
 
       res.status(202).json({
         ok: true,
