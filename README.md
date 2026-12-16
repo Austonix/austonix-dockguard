@@ -11,6 +11,8 @@ AI-powered Revenue Protection and FMC OSRA-2022 Dispute Recovery Platform for sm
 - **OSRA-2022 dispute packet generation** (46 CFR §§ 541.5, 541.6, 541.7, 545.5)
 - **LFD Risk Radar dashboard API** with pilot guarantee tracking ($7,500 ROI target)
 - **Agent tool registry** for Demurrage Dispute Concierge, Terminal Appointment Assistant, and Load Status Navigator
+- **Production adapters** for S3/R2 storage, LLM/rule extraction, Twilio SMS, Postmark email
+- **Webhook + agent API key auth** with fleet tenant isolation
 
 ## Quick Start
 
@@ -18,13 +20,26 @@ AI-powered Revenue Protection and FMC OSRA-2022 Dispute Recovery Platform for sm
 # Prerequisites: PostgreSQL 14+, Redis 6+, Node.js 20+
 
 cp .env.example .env
-# Edit .env with your DATABASE_URL and REDIS_URL
+# Edit .env with DATABASE_URL, REDIS_URL, and optional production credentials
 
 npm install
 npm run db:migrate
 npm run test:integration   # requires live Postgres + Redis
 npm run dev
 ```
+
+## Production adapters & auth
+
+| Concern | Env / mechanism |
+|---------|-----------------|
+| Object storage | `S3_*` (S3 / R2 / MinIO SigV4 PUT). Falls back to internal pseudo-URLs when unset. |
+| Document extraction | Rule-based subject/URL parser + optional `OPENAI_*` LLM JSON extraction |
+| SMS | Twilio (`TWILIO_*`). Logs to console when unset. |
+| Email | Postmark (`POSTMARK_*`). Logs to console when unset. |
+| Webhook auth | `DOCKGUARD_WEBHOOK_SECRET` → Bearer or `X-DockGuard-Signature: sha256=<hmac>` on USSD / email / QR |
+| Agent auth | `Authorization: Bearer dg_...` or `X-Api-Key` → `api_keys` table (sha256). Bootstrap via `DOCKGUARD_BOOTSTRAP_API_KEY` + `DOCKGUARD_BOOTSTRAP_FLEET_ID`. Dev allows body `fleetId` when secrets unset. |
+
+In production (`NODE_ENV=production`) webhook and agent auth are required even if secrets are missing (503/401).
 
 ## API Surface
 
@@ -36,7 +51,7 @@ npm run dev
 | POST | `/api/documents/upload` | Direct base64 PDF upload |
 | GET | `/api/fleets/:fleetId/dashboard` | Risk radar + disputes summary |
 | GET | `/api/agents` | List DockGuard agents + tool schemas (function-calling) |
-| POST | `/api/agents/:agentId/tools/:toolName` | Execute a tenant-scoped agent tool (`fleetId` required) |
+| POST | `/api/agents/:agentId/tools/:toolName` | Execute a tenant-scoped agent tool (API key or bootstrap auth) |
 | GET | `/health` | Liveness / readiness |
 
 ## Pilot Commercial Model
@@ -49,7 +64,7 @@ npm run dev
 ## Architecture
 
 ```
-Express API ──► PostgreSQL (containers, gate_events, invoices, disputes)
+Express API ──► PostgreSQL (containers, gate_events, invoices, disputes, api_keys)
      │
      └──► BullMQ / Redis
               ├── dockguard-doc-ingestion

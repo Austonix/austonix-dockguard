@@ -2,10 +2,13 @@ import { Router, Request, Response } from 'express';
 import { Pool } from 'pg';
 import { Queue } from 'bullmq';
 import {
-  AgentExecutionContext,
   createDockGuardAgentRegistry,
   DockGuardAgentId,
 } from '../agents/dockguardAgentRegistry';
+import {
+  AuthenticatedAgentRequest,
+  createAgentAuthMiddleware,
+} from '../middleware/auth';
 import { AlertJobData } from '../workers/alerts.worker';
 import { GenerateDisputePacketJob } from '../workers/disputePacket.worker';
 
@@ -20,6 +23,7 @@ export function createAgentsRouter(
     alertsQueue,
     disputeQueue,
   });
+  const agentAuth = createAgentAuthMiddleware(pool);
 
   // List available DockGuard agents and their JSON tool schemas
   router.get('/api/agents', (_req: Request, res: Response) => {
@@ -40,7 +44,8 @@ export function createAgentsRouter(
   // Execute a scoped tool call for a specific DockGuard agent
   router.post(
     '/api/agents/:agentId/tools/:toolName',
-    async (req: Request, res: Response) => {
+    agentAuth,
+    async (req: AuthenticatedAgentRequest, res: Response) => {
       try {
         const agentId = String(req.params.agentId ?? '') as DockGuardAgentId;
         const toolName = String(req.params.toolName ?? '');
@@ -57,19 +62,31 @@ export function createAgentsRouter(
           return;
         }
 
-        const fleetId = String(req.body.fleetId ?? '').trim();
-        const actorId = String(req.body.actorId ?? 'system').trim();
-        const actorRole = (req.body.actorRole ??
-          'DISPATCHER') as AgentExecutionContext['actorRole'];
-        const input = (req.body.input ?? {}) as Record<string, unknown>;
-
-        if (!fleetId) {
-          res.status(400).json({ error: 'fleetId is required for tenant scoping.' });
+        const auth = req.agentAuth;
+        if (!auth?.fleetId) {
+          res.status(401).json({ error: 'Unauthenticated agent request.' });
           return;
         }
 
-        const result = await tool.execute({ fleetId, actorId, actorRole }, input);
-        res.status(200).json({ ok: true, agentId, toolName, result });
+        // Prefer authenticated fleetId; never trust model-supplied fleetId for tenant isolation
+        const input = (req.body.input ?? {}) as Record<string, unknown>;
+
+        const result = await tool.execute(
+          {
+            fleetId: auth.fleetId,
+            actorId: auth.actorId,
+            actorRole: auth.actorRole,
+          },
+          input
+        );
+
+        res.status(200).json({
+          ok: true,
+          agentId,
+          toolName,
+          fleetId: auth.fleetId,
+          result,
+        });
       } catch (err) {
         console.error('[DockGuard Agent Tool Error]', err);
         res.status(400).json({
