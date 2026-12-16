@@ -93,7 +93,7 @@ async function s3PutObject(
       'X-Amz-Date': amzDate,
       Authorization: authorization,
     },
-    body: bytes,
+    body: new Uint8Array(bytes),
   });
 
   if (!response.ok) {
