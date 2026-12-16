@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router, Request, Response } from 'express';
 import { Pool } from 'pg';
 import { Queue } from 'bullmq';
+import { createWebhookAuthMiddleware } from '../middleware/auth';
 
 export interface DocumentStorageAdapter {
   uploadFile(key: string, bytes: Buffer, mimeType: string): Promise<string>;
@@ -17,8 +18,9 @@ export function createIngestionRouter(
   ingestQueue: Queue<IngestDocumentJob>
 ): Router {
   const router = Router();
+  const webhookAuth = createWebhookAuthMiddleware();
 
-  router.post('/webhooks/inbound-email', async (req: Request, res: Response) => {
+  router.post('/webhooks/inbound-email', webhookAuth, async (req: Request, res: Response) => {
     try {
       const messageId = String(req.body.messageId ?? '').trim();
       const toAddress = String(req.body.toAddress ?? '').trim().toLowerCase();
