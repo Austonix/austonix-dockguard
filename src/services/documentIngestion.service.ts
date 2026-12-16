@@ -207,7 +207,7 @@ export class DocumentIngestionService {
         await this.disputeQueue.add(
           'generate-osra-packet',
           { invoiceId: createdInvoiceId },
-          { jobId: `invoice:${createdInvoiceId}` }
+          { jobId: `invoice-${createdInvoiceId}` }
         );
       }
     } catch (err) {
