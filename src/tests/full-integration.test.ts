@@ -27,7 +27,7 @@ import {
 } from '../services/documentIngestion.service';
 import { NotificationSender } from '../services/alerts.service';
 import { ObjectStorageAdapter, OsraDisputePacketService } from '../services/disputePacket.service';
-import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createFleetApiKey } from '../middleware/auth';
+import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createFleetApiKey, createFleetWebhookCredential, WebhookPurpose } from '../middleware/auth';
 
 const DATABASE_URL = process.env.DATABASE_URL ?? '';
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
@@ -64,6 +64,14 @@ async function waitFor<T>(
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for async worker result.`);
+}
+
+function webhookHeaders(token: string, nonce = crypto.randomBytes(18).toString('base64url'), timestampSeconds = Math.floor(Date.now() / 1000)): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    'X-DockGuard-Timestamp': String(timestampSeconds),
+    'X-DockGuard-Nonce': nonce,
+  };
 }
 
 test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSRA-2022 Packet -> Dashboard', async (t) => {
@@ -242,6 +250,23 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     [`integ-fleet-b-${runId}`, `Integration Fleet B ${runId}`, `fleet-b-${runId}@drayage.test`, '+17135550101']
   );
   fleetBId = fleetBRes.rows[0].id;
+
+  const inboundWebhook = await createFleetWebhookCredential(pool, {
+    fleetId, purpose: 'INBOUND_EMAIL', label: `email-${runId}`,
+  });
+  const ussdWebhook = await createFleetWebhookCredential(pool, {
+    fleetId, purpose: 'USSD', label: `ussd-${runId}`,
+  });
+  const qrWebhook = await createFleetWebhookCredential(pool, {
+    fleetId, purpose: 'QR', label: `qr-${runId}`,
+  });
+  const expiredWebhook = await createFleetWebhookCredential(pool, {
+    fleetId, purpose: 'INBOUND_EMAIL', label: `expired-${runId}`,
+  });
+  await pool.query(
+    `UPDATE fleet_webhook_credentials SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`,
+    [expiredWebhook.credentialId]
+  );
 
   const dispatcherCredential = await createFleetApiKey(pool, {
     fleetId,
