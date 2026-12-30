@@ -9,6 +9,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "db:migrate": "psql \"$DATABASE_URL\" -f db/schema.sql",
+    "test:agentic": "tsx --test src/agentic/runtime.test.ts",
     "test:integration": "tsx --test src/tests/full-integration.test.ts"
   },
   "dependencies": {
