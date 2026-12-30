@@ -276,6 +276,12 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     'dashboard:read',
     'documents:write',
   ]);
+
+  const credentialUse = await pool.query<{ last_used_at: Date | null }>(
+    `SELECT last_used_at FROM api_keys WHERE id = $1`,
+    [dispatcherCredential.apiKeyId]
+  );
+  assert.ok(credentialUse.rows[0]?.last_used_at, 'successful authentication must record credential use');
   const driverCredential = await createFleetApiKey(pool, {
     fleetId,
     actorId: `driver:${runId}`,
