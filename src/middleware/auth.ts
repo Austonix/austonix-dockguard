@@ -7,13 +7,15 @@ export type AuthScope =
   | 'documents:write'
   | 'dashboard:read'
   | 'agents:execute'
-  | 'gate-events:write';
+  | 'gate-events:write'
+  | 'gate-passes:manage';
 
 export const AUTH_SCOPES: readonly AuthScope[] = [
   'documents:write',
   'dashboard:read',
   'agents:execute',
   'gate-events:write',
+  'gate-passes:manage',
 ];
 
 export interface AgentAuthContext {
@@ -30,7 +32,7 @@ export interface AuthenticatedAgentRequest extends Request {
 }
 
 const ROLE_ALLOWED_SCOPES: Record<ActorRole, readonly AuthScope[]> = {
-  DISPATCHER: ['documents:write', 'dashboard:read', 'agents:execute'],
+  DISPATCHER: ['documents:write', 'dashboard:read', 'agents:execute', 'gate-passes:manage'],
   DRIVER: ['gate-events:write'],
   // SYSTEM credentials are intentionally powerless unless a future, explicit
   // platform-operator policy defines a separately reviewed scope.
