@@ -41,12 +41,14 @@ export class OsraDisputePacketService {
     private readonly storage: ObjectStorageAdapter
   ) {}
 
-  async generatePacketForInvoice(invoiceId: string): Promise<{
+  async generatePacketForInvoice(invoiceId: string, fleetId: string): Promise<{
     packetId: string;
     packetPdfUrl: string;
     disputedAmountUsd: number;
     groundsCount: number;
   }> {
+    if (!fleetId?.trim()) throw new Error('Fleet context is required to generate a dispute packet.');
+
     const invRes = await this.pool.query<{
       id: string;
       fleet_id: string;
@@ -71,9 +73,12 @@ export class OsraDisputePacketService {
          c.carrier,
          c.lfd_at
        FROM carrier_invoices i
-       JOIN containers c ON c.id = i.container_id
-       WHERE i.id = $1`,
-      [invoiceId]
+       JOIN containers c
+         ON c.id = i.container_id
+        AND c.fleet_id = i.fleet_id
+       WHERE i.id = $1
+         AND i.fleet_id = $2`,
+      [invoiceId, fleetId]
     );
 
     if (invRes.rowCount === 0) {
@@ -95,20 +100,18 @@ export class OsraDisputePacketService {
     }>(
       `SELECT event_type, source, driver_phone, gps_lat, gps_lng, photo_url, notes, recorded_at
        FROM gate_events
-       WHERE container_id = $1
+       WHERE fleet_id = $1 AND container_id = $2
        ORDER BY recorded_at ASC`,
-      [inv.container_id]
+      [inv.fleet_id, inv.container_id]
     );
 
     const closuresRes = await this.pool.query<{
       terminal: string;
       carrier: string;
       is_closed: boolean;
-      reroute_terminal: string | null;
-      reroute_instructions: string | null;
       updated_at: string;
     }>(
-      `SELECT terminal, carrier, is_closed, reroute_terminal, reroute_instructions, updated_at
+      `SELECT terminal, carrier, is_closed, updated_at
        FROM terminal_return_closures
        WHERE terminal = $1 AND carrier = $2`,
       [inv.terminal, inv.carrier]
@@ -137,9 +140,7 @@ export class OsraDisputePacketService {
           timestamp: new Date(cl.updated_at).toISOString(),
           source: 'TERMINAL_CLOSURE_LOG',
           eventType: 'EMPTY_RETURN_CLOSED',
-          details: `${cl.terminal} closed empty returns for ${cl.carrier}${
-            cl.reroute_terminal ? ` (Reroute: ${cl.reroute_terminal})` : ''
-          }`,
+          details: `${cl.terminal} closed empty returns for ${cl.carrier}`,
         });
       }
     }
@@ -236,6 +237,8 @@ export class OsraDisputePacketService {
          evidence_manifest = EXCLUDED.evidence_manifest,
          packet_pdf_url = EXCLUDED.packet_pdf_url,
          generated_at = NOW()
+       WHERE dispute_packets.fleet_id = EXCLUDED.fleet_id
+         AND dispute_packets.container_id = EXCLUDED.container_id
        RETURNING id`,
       [
         inv.fleet_id,
@@ -247,6 +250,10 @@ export class OsraDisputePacketService {
         packetPdfUrl,
       ]
     );
+
+    if ((packetRes.rowCount ?? 0) !== 1) {
+      throw new Error('Dispute packet ownership conflict; no packet was updated.');
+    }
 
     return {
       packetId: packetRes.rows[0].id,

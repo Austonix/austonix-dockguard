@@ -9,6 +9,7 @@ import {
 export const DISPUTE_QUEUE_NAME = 'dockguard-osra-disputes';
 
 export interface GenerateDisputePacketJob {
+  fleetId: string;
   invoiceId: string;
 }
 
@@ -36,8 +37,12 @@ export function startDisputePacketWorker(
   const worker = new Worker<GenerateDisputePacketJob>(
     DISPUTE_QUEUE_NAME,
     async (job) => {
+      if (!job.data.fleetId?.trim() || !job.data.invoiceId?.trim()) {
+        throw new Error('Dispute job requires explicit fleet and invoice identifiers.');
+      }
       const result = await packetService.generatePacketForInvoice(
-        job.data.invoiceId
+        job.data.invoiceId,
+        job.data.fleetId
       );
       console.info(
         `[DockGuard OSRA-2022] Packet ready: packetId=${result.packetId} disputed=$${result.disputedAmountUsd} url=${result.packetPdfUrl}`
