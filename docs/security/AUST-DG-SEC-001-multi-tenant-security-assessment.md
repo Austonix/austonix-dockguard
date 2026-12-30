@@ -118,9 +118,10 @@ The inventory below names observed query families and the mandatory change. All 
 
 - Invoice/container join currently filters invoice ID only. Require `i.id = $invoiceId AND i.fleet_id = $tenant`, and enforce `c.fleet_id = i.fleet_id` and `c.id = i.container_id`.
 - Gate events query by container ID must be tenant-constrained through a verified tenant-owned container.
-- Terminal closure query is global by terminal/carrier. Document and enforce whether this is global reference data; global facts must not carry tenant-specific instructions or recipients.
+- Terminal closure query is global by terminal/carrier. Apply the explicit ownership decision in Section 5.9: verified closure status may be shared as global reference fact, but reroute instructions, recipients, acknowledgements, overrides and resulting actions are fleet-scoped.
 - Object key `disputes/<fleetId>/...` must use verified fleet identity; generated packet and retrieval must be tenant-authorized.
 - Packet upsert must enforce invoice/container/fleet consistency and idempotent ownership. Do not allow an invoice ID from another fleet to overwrite or reveal a packet.
+- The invoice/container lookup must require all of: invoice ID, authenticated fleet ID, container ID referenced by that invoice, and matching fleet IDs on both rows. A mismatch must abort before evidence collection, PDF generation, object storage or packet upsert.
 
 ### 5.6 `src/services/alerts.service.ts`
 
@@ -146,6 +147,27 @@ The inventory below names observed query families and the mandatory change. All 
 - Global reroute broadcast: currently ignores `ctx` and inserts a global terminal closure, then enqueues global reroute job. Require explicit global-operator permission and audited global scope, or convert to fleet-scoped closure and job. Do not let ordinary tenant dispatcher broadcast across all fleets.
 - Load status: container query is fleet-scoped; gate event query by container ID must also be tenant-scoped through verified container ownership.
 - Agent tool schemas and model inputs are untrusted. Tenant identity must be supplied by execution context, not tool arguments.
+
+## 5.9 Explicit terminal-closure and reroute ownership decision
+
+The baseline `terminal_return_closures` table is a shared operational reference only for externally verified terminal/carrier closure facts. Its global fields are limited to the fact that a terminal/carrier return location is open or closed, the authoritative source/provenance, observation time, and effective/expiry time. It must not be used as a shared store for a fleet's reroute preference, dispatcher instruction, recipient, acknowledgement, override, or action history.
+
+- **Global fact:** a terminal/carrier closure verified from an authoritative terminal/provider source may be read by all tenants as read-only reference data. Writes are restricted to a separately authenticated platform integration/operator with source provenance and audit history.
+- **Tenant instruction:** reroute terminal, alternate return location, dispatcher notes, driver instructions, recipients, alert-delivery state and acknowledgements belong to the fleet. Store them in fleet-owned records (or the corresponding fleet-owned container fields) protected by fleet ownership constraints and RLS.
+- **Alert fan-out:** a global closure event may trigger evaluation across fleets, but processing must partition by fleet. Each fleet's candidate containers, reroute instructions, recipient resolution, idempotency namespace and outbound messages are handled in an isolated tenant context. A Fleet A dispatcher or agent cannot create or modify a global closure or cause a cross-fleet broadcast.
+- **Authorization:** only a dedicated platform-operator permission may publish or correct a global closure fact. Tenant dispatchers may create reroute instructions only for their own fleet. Global operator actions must be audited separately from tenant actions.
+- **Fail-safe:** until the global fact source, write authority and tenant-partitioned fan-out are implemented and tested, disable the current all-fleet reroute path. Do not interpret an unverified closure as a global fact.
+
+## 5.10 Dispute invoice/container ownership invariant
+
+A dispute packet is valid only when the invoice, its referenced container, the packet and all selected evidence resolve to the same authenticated fleet. Enforce this at both service and database layers:
+
+1. Resolve invoice using `id = $invoiceId AND fleet_id = $authenticatedFleetId`.
+2. Resolve its container using `container.id = invoice.container_id AND container.fleet_id = invoice.fleet_id`; never independently trust a container ID from a job, model or request.
+3. Create/update a packet only when `packet.fleet_id = invoice.fleet_id` and `packet.container_id = invoice.container_id`.
+4. Add composite uniqueness/references (for example, unique `(fleet_id, id)` keys and composite foreign keys) so cross-fleet invoice/container/packet relationships are rejected even if an application predicate is omitted.
+5. Collect gate events and documents only through the already verified tenant-owned container/invoice relationship.
+6. Assert no side effects on mismatch: no PDF generation, object write, packet mutation, queue retry that drops tenant context, or disclosure of whether the foreign invoice exists.
 
 ## 6. Background job and worker inventory
 
