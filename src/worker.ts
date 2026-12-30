@@ -30,19 +30,22 @@ async function bootstrapWorkers(): Promise<void> {
   const ingestionQueue = createIngestionQueue(redisQueueClient);
   const alertsQueue = createAlertsQueue(redisQueueClient);
   const disputeQueue = createDisputeQueue(redisQueueClient);
+  let ingestionWorker: ReturnType<typeof startDocumentIngestionWorker> | undefined;
+  let alertsWorker: ReturnType<typeof startAlertsWorker> | undefined;
+  let disputeWorker: ReturnType<typeof startDisputePacketWorker> | undefined;
 
   try {
     // The scheduler has a single owner: the worker service, never the API.
     await scheduleMorningLfdDigest(alertsQueue, portTimezone);
 
-    const ingestionWorker = startDocumentIngestionWorker(
+    ingestionWorker = startDocumentIngestionWorker(
       pool,
       redisWorkerClient,
       extractor,
       disputeQueue
     );
-    const alertsWorker = startAlertsWorker(pool, redisWorkerClient, sender);
-    const disputeWorker = startDisputePacketWorker(pool, redisWorkerClient, storage);
+    alertsWorker = startAlertsWorker(pool, redisWorkerClient, sender);
+    disputeWorker = startDisputePacketWorker(pool, redisWorkerClient, storage);
 
     console.info(
       '[Austonix DockGuard Worker] Started document ingestion, alerts and OSRA dispute workers.'
@@ -86,6 +89,11 @@ async function bootstrapWorkers(): Promise<void> {
       });
     });
   } catch (error) {
+    await Promise.all([
+      ingestionWorker?.close().catch(() => undefined) ?? Promise.resolve(),
+      alertsWorker?.close().catch(() => undefined) ?? Promise.resolve(),
+      disputeWorker?.close().catch(() => undefined) ?? Promise.resolve(),
+    ]);
     await Promise.all([
       ingestionQueue.close().catch(() => undefined),
       alertsQueue.close().catch(() => undefined),
