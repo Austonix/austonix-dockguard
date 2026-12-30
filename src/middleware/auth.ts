@@ -22,7 +22,7 @@ export interface AgentAuthContext {
   readonly actorRole: ActorRole;
   readonly permissions: readonly AuthScope[];
   readonly credentialId: string;
-  readonly authMethod: 'api_key' | 'bootstrap';
+  readonly authMethod: 'api_key';
 }
 
 export interface AuthenticatedAgentRequest extends Request {
@@ -126,19 +126,11 @@ export function hashApiKey(rawKey: string): string {
 }
 
 /**
- * Authenticate a fleet API key. There is deliberately no body.fleetId
- * development fallback. Tenant and actor identity are sourced only from the
- * active, unexpired, non-revoked credential record.
+ * Authenticate a fleet API key. There is deliberately no body.fleetId fallback
+ * and no environment bootstrap credential path. Tenant and actor identity are
+ * sourced only from the active, unexpired, non-revoked credential record.
  */
 export function createAgentAuthMiddleware(pool: Pool): RequestHandler {
-  const bootstrapEnabled = process.env.DOCKGUARD_BOOTSTRAP_AUTH_ENABLED === 'true';
-  const bootstrapKey = process.env.DOCKGUARD_BOOTSTRAP_API_KEY?.trim() ?? '';
-  const bootstrapFleetId = process.env.DOCKGUARD_BOOTSTRAP_FLEET_ID?.trim() ?? '';
-  const bootstrapScopesRaw = (process.env.DOCKGUARD_BOOTSTRAP_SCOPES ?? '')
-    .split(',')
-    .map((scope) => scope.trim())
-    .filter(Boolean);
-
   return async (
     req: AuthenticatedAgentRequest,
     res: Response,
@@ -152,32 +144,6 @@ export function createAgentAuthMiddleware(pool: Pool): RequestHandler {
 
       if (!rawKey) {
         res.status(401).json({ error: 'Authentication required.' });
-        return;
-      }
-
-      // Break-glass is disabled by default and uses a fixed actor identity.
-      if (
-        bootstrapEnabled &&
-        bootstrapKey &&
-        bootstrapFleetId &&
-        safeEqual(rawKey, bootstrapKey)
-      ) {
-        const scopes = bootstrapScopesRaw.filter(isAuthScope);
-        const configValid = bootstrapScopesRaw.length === scopes.length &&
-          scopes.every((scope) => ROLE_ALLOWED_SCOPES.SYSTEM.includes(scope));
-        if (!configValid || scopes.length === 0) {
-          res.status(503).json({ error: 'Bootstrap credential policy is invalid.' });
-          return;
-        }
-        req.agentAuth = freezeAuthContext({
-          fleetId: bootstrapFleetId,
-          actorId: 'bootstrap',
-          actorRole: 'SYSTEM',
-          permissions: scopes,
-          credentialId: 'bootstrap',
-          authMethod: 'bootstrap',
-        });
-        next();
         return;
       }
 
