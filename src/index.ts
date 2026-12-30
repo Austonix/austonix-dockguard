@@ -5,55 +5,28 @@ import { createGateRouter } from './routes/gate.routes';
 import { createIngestionRouter } from './routes/ingestion.routes';
 import { createDashboardRouter } from './routes/dashboard.routes';
 import { createAgentsRouter } from './routes/agents.routes';
-import {
-  createIngestionQueue,
-  startDocumentIngestionWorker,
-} from './workers/documentIngestion.worker';
-import {
-  createAlertsQueue,
-  scheduleMorningLfdDigest,
-  startAlertsWorker,
-} from './workers/alerts.worker';
-import {
-  createDisputeQueue,
-  startDisputePacketWorker,
-} from './workers/disputePacket.worker';
+import { createIngestionQueue } from './workers/documentIngestion.worker';
+import { createAlertsQueue } from './workers/alerts.worker';
+import { createDisputeQueue } from './workers/disputePacket.worker';
 import { createProductionAdapters } from './adapters';
 
-async function bootstrap() {
-  const databaseUrl = process.env.DATABASE_URL;
-  const redisUrl = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
+async function bootstrapApi(): Promise<void> {
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const redisUrl = process.env.REDIS_URL?.trim() || 'redis://127.0.0.1:6379';
   const port = Number(process.env.PORT ?? 3000);
-  const portTimezone = process.env.PORT_TIMEZONE ?? 'America/Chicago';
 
-  if (!databaseUrl) {
-    throw new Error('DATABASE_URL environment variable is required.');
+  if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required.');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('PORT must be a valid TCP port.');
   }
 
-  const pool = new Pool({
-    connectionString: databaseUrl,
-    max: 20,
-  });
-
+  const pool = new Pool({ connectionString: databaseUrl, max: 20 });
   const redisQueueClient = new IORedis(redisUrl, { maxRetriesPerRequest: null });
-  const redisWorkerClient = new IORedis(redisUrl, { maxRetriesPerRequest: null });
 
-  const { storage, extractor, sender } = createProductionAdapters();
-
+  const { storage } = createProductionAdapters();
   const ingestionQueue = createIngestionQueue(redisQueueClient);
   const alertsQueue = createAlertsQueue(redisQueueClient);
   const disputeQueue = createDisputeQueue(redisQueueClient);
-
-  await scheduleMorningLfdDigest(alertsQueue, portTimezone);
-
-  const ingestionWorker = startDocumentIngestionWorker(
-    pool,
-    redisWorkerClient,
-    extractor,
-    disputeQueue
-  );
-  const alertsWorker = startAlertsWorker(pool, redisWorkerClient, sender);
-  const disputeWorker = startDisputePacketWorker(pool, redisWorkerClient, storage);
 
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -63,12 +36,9 @@ async function bootstrap() {
     try {
       await pool.query('SELECT 1');
       await redisQueueClient.ping();
-      res.status(200).json({ status: 'ok', service: 'austonix-dockguard' });
-    } catch (err) {
-      res.status(503).json({
-        status: 'degraded',
-        error: err instanceof Error ? err.message : 'Healthcheck failed',
-      });
+      res.status(200).json({ status: 'ok', service: 'austonix-dockguard-api' });
+    } catch {
+      res.status(503).json({ status: 'degraded', service: 'austonix-dockguard-api' });
     }
   });
 
@@ -78,35 +48,43 @@ async function bootstrap() {
   app.use('/', createAgentsRouter(pool, alertsQueue, disputeQueue));
 
   const server = app.listen(port, () => {
-    console.log(`[Austonix DockGuard] API & workers running on port ${port}`);
+    console.log(`[Austonix DockGuard API] Listening on port ${port}`);
   });
 
-  const shutdown = async (signal: string) => {
-    console.info(`[Austonix DockGuard] Received ${signal}, shutting down...`);
-    server.close();
-    await Promise.all([
-      ingestionWorker.close(),
-      alertsWorker.close(),
-      disputeWorker.close(),
-    ]);
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.info(`[Austonix DockGuard API] Received ${signal}; draining HTTP and queue producers.`);
+
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+    });
+
     await Promise.all([
       ingestionQueue.close(),
       alertsQueue.close(),
       disputeQueue.close(),
     ]);
-    await Promise.all([
-      redisQueueClient.quit(),
-      redisWorkerClient.quit(),
-      pool.end(),
-    ]);
-    process.exit(0);
+    await Promise.all([redisQueueClient.quit(), pool.end()]);
+    console.info('[Austonix DockGuard API] Shutdown complete.');
   };
 
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
-  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.once('SIGTERM', () => {
+    void shutdown('SIGTERM').catch((error) => {
+      console.error('[Austonix DockGuard API] Shutdown failed', error);
+      process.exitCode = 1;
+    });
+  });
+  process.once('SIGINT', () => {
+    void shutdown('SIGINT').catch((error) => {
+      console.error('[Austonix DockGuard API] Shutdown failed', error);
+      process.exitCode = 1;
+    });
+  });
 }
 
-bootstrap().catch((err) => {
-  console.error('[Austonix DockGuard Fatal Startup Error]', err);
-  process.exit(1);
+bootstrapApi().catch((error: unknown) => {
+  console.error('[Austonix DockGuard API Fatal Startup Error]', error);
+  process.exitCode = 1;
 });
