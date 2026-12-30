@@ -14,7 +14,7 @@ on:
       - "scripts/**/*.ts"
       - ".github/workflows/full-integration-suite.yml"
   pull_request:
-    branches: ["main", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2", "security/slice-b-tenant-owned-events-disputes"]
+    branches: ["main", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2", "security/slice-b-tenant-owned-events-disputes", "security/slice-c-webhook-and-qr-credentials"]
   workflow_dispatch:
     inputs:
       port_timezone:
