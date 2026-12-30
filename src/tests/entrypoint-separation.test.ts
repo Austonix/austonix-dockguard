@@ -31,3 +31,14 @@ test('package scripts expose independent API and worker processes', async () => 
   assert.equal(packageJson.scripts?.dev, 'tsx watch src/index.ts');
   assert.equal(packageJson.scripts?.['dev:worker'], 'tsx watch src/worker.ts');
 });
+
+test('tenant transaction helper uses transaction-local fleet context', async () => {
+  const helper = await readFile('src/db/tenantTransaction.ts', 'utf8');
+  const dashboard = await readFile('src/services/dashboard.service.ts', 'utf8');
+  assert.match(helper, /BEGIN/);
+  assert.match(helper, /set_config\('app\.fleet_id', \$1, TRUE\)/);
+  assert.match(helper, /COMMIT/);
+  assert.match(helper, /ROLLBACK/);
+  assert.match(dashboard, /withFleetTransaction/);
+  assert.doesNotMatch(helper, /SET app\.fleet_id\s*=/i, 'session-level SET must not be used');
+});

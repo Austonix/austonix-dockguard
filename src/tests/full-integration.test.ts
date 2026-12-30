@@ -28,6 +28,7 @@ import {
 import { NotificationSender } from '../services/alerts.service';
 import { ObjectStorageAdapter, OsraDisputePacketService } from '../services/disputePacket.service';
 import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createFleetApiKey, createFleetWebhookCredential } from '../middleware/auth';
+import { withFleetTransaction } from '../db/tenantTransaction';
 
 const DATABASE_URL = process.env.DATABASE_URL ?? '';
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
@@ -78,6 +79,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   assert.ok(DATABASE_URL, 'DATABASE_URL must be set for full integration tests.');
 
   const pool = new Pool({ connectionString: DATABASE_URL, max: 15 });
+  const tenantContextPool = new Pool({ connectionString: DATABASE_URL, max: 1 });
   const redisQueue = new IORedis(REDIS_URL, { maxRetriesPerRequest: null });
   const redisWorker = new IORedis(REDIS_URL, { maxRetriesPerRequest: null });
 
@@ -231,6 +233,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
       await pool.query(`DELETE FROM fleets WHERE id = ANY($1::uuid[])`, [fleetIds]);
     }
     await pool.end();
+    await tenantContextPool.end();
     await redisQueue.quit();
     await redisWorker.quit();
   });
@@ -242,6 +245,56 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     [fleetSlug, `Integration Drayage ${runId}`, `ops-${runId}@drayage.test`, '+17135550100']
   );
   fleetId = fleetRes.rows[0].id;
+
+  await assert.rejects(
+    withFleetTransaction(tenantContextPool, '', async () => undefined),
+    /Authenticated fleet ID is required/
+  );
+
+  const committedTenant = await withFleetTransaction(
+    tenantContextPool,
+    fleetId,
+    async (client) => {
+      const result = await client.query<{ fleet_id: string }>(
+        `SELECT current_setting('app.fleet_id', TRUE) AS fleet_id`
+      );
+      return result.rows[0]?.fleet_id;
+    }
+  );
+  assert.equal(committedTenant, fleetId);
+
+  // max: 1 forces this to be the same physical pooled PostgreSQL connection.
+  // SET LOCAL must have been cleared by COMMIT before another tenant can use it.
+  const afterCommitClient = await tenantContextPool.connect();
+  try {
+    const afterCommit = await afterCommitClient.query<{ fleet_id: string | null }>(
+      `SELECT NULLIF(current_setting('app.fleet_id', TRUE), '') AS fleet_id`
+    );
+    assert.equal(afterCommit.rows[0]?.fleet_id, null);
+  } finally {
+    afterCommitClient.release();
+  }
+
+  await assert.rejects(
+    withFleetTransaction(tenantContextPool, fleetId, async (client) => {
+      const inRollback = await client.query<{ fleet_id: string }>(
+        `SELECT current_setting('app.fleet_id', TRUE) AS fleet_id`
+      );
+      assert.equal(inRollback.rows[0]?.fleet_id, fleetId);
+      throw new Error('intentional tenant transaction rollback');
+    }),
+    /intentional tenant transaction rollback/
+  );
+
+  const afterRollbackClient = await tenantContextPool.connect();
+  try {
+    const afterRollback = await afterRollbackClient.query<{ fleet_id: string | null }>(
+      `SELECT NULLIF(current_setting('app.fleet_id', TRUE), '') AS fleet_id`
+    );
+    assert.equal(afterRollback.rows[0]?.fleet_id, null);
+  } finally {
+    afterRollbackClient.release();
+  }
 
   const fleetBRes = await pool.query<{ id: string }>(
     `INSERT INTO fleets (slug, name, dispatcher_email, dispatcher_phone)
