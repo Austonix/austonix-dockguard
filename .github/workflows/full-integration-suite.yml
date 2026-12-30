@@ -8,6 +8,8 @@ on:
       - "package-lock.json"
       - "tsconfig.json"
       - "db/schema.sql"
+      - "db/migrations/**"
+      - "db/tests/**"
       - "src/**/*.ts"
       - ".github/workflows/full-integration-suite.yml"
   pull_request:
@@ -29,18 +31,16 @@ concurrency:
 
 jobs:
   integration:
-    name: Postgres + Redis + BullMQ Integration
+    name: Postgres + Redis + BullMQ + Agentic Migration
     runs-on: ubuntu-latest
     defaults:
       run:
         shell: bash
-
     env:
       PORT: "3000"
       PORT_TIMEZONE: ${{ inputs.port_timezone || 'America/Chicago' }}
       DATABASE_URL: "postgres://dockguard:dockguard@127.0.0.1:5432/dockguard_test"
       REDIS_URL: "redis://127.0.0.1:6379"
-
     services:
       postgres:
         image: postgres:16-alpine
@@ -55,7 +55,6 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
-
       redis:
         image: redis:7-alpine
         ports:
@@ -65,28 +64,56 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
-
       - name: Install dependencies
         run: npm install --no-audit --no-fund
-
-      - name: Install PostgreSQL client for schema bootstrap
+      - name: Install PostgreSQL client
         run: |
           sudo apt-get update -y
           sudo apt-get install -y postgresql-client
-
-      - name: Apply DockGuard database schema
+      - name: Bootstrap base DockGuard schema
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
+      - name: Apply agentic runtime migration
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_agentic_runtime.sql
+      - name: Verify migration is idempotent
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_agentic_runtime.sql
+      - name: Verify agentic persistence objects and constraints
         run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
-
-      - name: Run full integration test suite
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            required_table TEXT;
+          BEGIN
+            FOREACH required_table IN ARRAY ARRAY[
+              'agent_run_traces',
+              'extraction_field_evidence',
+              'carrier_terminal_profiles',
+              'dispatcher_reviews',
+              'agent_eval_cases',
+              'tenant_cost_events'
+            ] LOOP
+              IF to_regclass('public.' || required_table) IS NULL THEN
+                RAISE EXCEPTION 'Missing agentic runtime table: %', required_table;
+              END IF;
+            END LOOP;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_indexes
+              WHERE schemaname = 'public'
+                AND tablename = 'agent_run_traces'
+                AND indexdef ILIKE '%UNIQUE%fleet_id%idempotency_key%'
+            ) THEN
+              RAISE EXCEPTION 'Missing tenant-scoped trace idempotency constraint';
+            END IF;
+          END $$;
+          SQL
+      - name: Run nine-layer runtime unit tests
+        run: npm run test:agentic
+      - name: Run full application integration suite
         run: npm run test:integration
