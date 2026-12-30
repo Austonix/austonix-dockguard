@@ -82,8 +82,12 @@ jobs:
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
       - name: Apply agentic runtime migration
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_agentic_runtime.sql
-      - name: Verify migration is idempotent
+      - name: Verify agentic migration is idempotent
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_agentic_runtime.sql
+      - name: Apply authenticated fleet context migration
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/002_authenticated_fleet_context.sql
+      - name: Verify authenticated fleet context migration is idempotent
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/002_authenticated_fleet_context.sql
       - name: Verify agentic persistence objects and constraints
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
@@ -110,6 +114,32 @@ jobs:
                 AND indexdef ILIKE '%UNIQUE%fleet_id%idempotency_key%'
             ) THEN
               RAISE EXCEPTION 'Missing tenant-scoped trace idempotency constraint';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'api_keys'
+                AND column_name = 'actor_id'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'api_keys'
+                AND column_name = 'scopes'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'api_keys'
+                AND column_name = 'expires_at'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'api_keys'
+                AND column_name = 'revoked_at'
+            ) THEN
+              RAISE EXCEPTION 'Missing authenticated API-key context columns';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'api_keys'::regclass
+                AND conname = 'api_keys_scopes_allowlist'
+            ) THEN
+              RAISE EXCEPTION 'Missing API-key scope allowlist constraint';
             END IF;
           END $$;
           SQL
