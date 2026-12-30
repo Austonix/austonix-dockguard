@@ -188,15 +188,22 @@ export function createAgentAuthMiddleware(pool: Pool): RequestHandler {
         return;
       }
 
-      await pool.query(
+      const usedCredential = await pool.query(
         `UPDATE api_keys
          SET last_used_at = NOW()
          WHERE id = $1
            AND is_active = TRUE
            AND revoked_at IS NULL
-           AND expires_at > NOW()`,
+           AND expires_at > NOW()
+         RETURNING id`,
         [row.id]
       );
+      // Re-check conditions atomically so a key revoked/expired after SELECT
+      // cannot win a lookup-vs-use race.
+      if ((usedCredential.rowCount ?? 0) !== 1) {
+        res.status(401).json({ error: 'Invalid or expired API key.' });
+        return;
+      }
 
       req.agentAuth = freezeAuthContext({
         fleetId: row.fleet_id,
