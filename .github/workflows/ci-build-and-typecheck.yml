@@ -8,6 +8,7 @@ on:
       - "package-lock.json"
       - "tsconfig.json"
       - "src/**/*.ts"
+      - "scripts/**/*.ts"
       - ".github/workflows/ci-build-and-typecheck.yml"
   pull_request:
     branches: ["main", "develop"]
@@ -41,5 +42,7 @@ jobs:
         run: npm run test:agentic
       - name: Typecheck TypeScript sources
         run: npx tsc --noEmit -p tsconfig.json
+      - name: Typecheck migration runner
+        run: npx tsc --noEmit --target ES2022 --module CommonJS --moduleResolution Node --strict --esModuleInterop --skipLibCheck scripts/migrate.ts
       - name: Build production bundle
         run: npm run build
