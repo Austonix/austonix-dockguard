@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { DockGuardDocType } from '../services/documentIngestion.service';
 
 export type EvidenceSource = 'pdf_bbox' | 'email_header' | 'terminal_api' | 'dispatcher_override';
 export type EvidencePointer = {
@@ -74,9 +75,57 @@ export type GateDecision =
   | { action: 'AUTO_COMMIT'; reasons: [] }
   | { action: 'HUMAN_REVIEW'; reasons: string[] };
 
+const SUPPORTED_DOCUMENT_TYPES = new Set<Exclude<DockGuardDocType, 'UNKNOWN'>>([
+  'DELIVERY_ORDER',
+  'BILL_OF_LADING',
+  'ARRIVAL_NOTICE',
+  'CARRIER_INVOICE',
+]);
+
+function normalizedCalendarDate(value: string): string | null {
+  let year: number, month: number, day: number;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  const us = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value);
+  if (iso) [, year, month, day] = iso.map(Number) as [number, number, number, number];
+  else if (us) [, month, day, year] = us.map(Number) as [number, number, number, number];
+  else return null;
+
+  const date = new Date(0);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCFullYear(year, month - 1, day);
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    return null;
+  }
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function isStrictCalendarDate(value: string): boolean {
+  return normalizedCalendarDate(value) !== null;
+}
+
+function sourceSupportsValue(value: unknown, rawText: string): boolean {
+  if (typeof value !== 'string' || !value.trim()) return false;
+
+  const expectedDate = normalizedCalendarDate(value);
+  if (expectedDate) {
+    const sourceDates = rawText.match(/\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{4})\b/g) ?? [];
+    return sourceDates.some((sourceDate) => normalizedCalendarDate(sourceDate) === expectedDate);
+  }
+
+  const normalizeIdentifier = (input: string) => input.replace(/[^a-z0-9]/gi, '').toUpperCase();
+  const expected = normalizeIdentifier(value);
+  if (!expected) return false;
+
+  // Match a complete source token, not a substring of a longer identifier.
+  const sourceTokens = rawText.match(/[a-z0-9]+(?:[-_/][a-z0-9]+)*/gi) ?? [];
+  return sourceTokens.some((token) => normalizeIdentifier(token) === expected);
+}
+
 function hasGrounding(field: GroundedField<unknown> | null | undefined): boolean {
   const evidence = field?.evidence;
   if (!evidence?.sourceType || !evidence.sourceId?.trim() || !evidence.rawText?.trim()) return false;
+  if (!sourceSupportsValue(field?.value, evidence.rawText)) return false;
+
   if (evidence.sourceType === 'pdf_bbox') {
     const box = evidence.bbox;
     return Number.isInteger(evidence.pageNumber) && (evidence.pageNumber ?? 0) > 0 &&
@@ -91,20 +140,11 @@ function hasGrounding(field: GroundedField<unknown> | null | undefined): boolean
   return false;
 }
 
-function isStrictCalendarDate(value: string): boolean {
-  let year: number, month: number, day: number;
-  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  const us = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value);
-  if (iso) [, year, month, day] = iso.map(Number) as [number, number, number, number];
-  else if (us) [, month, day, year] = us.map(Number) as [number, number, number, number];
-  else return false;
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
-}
-
 export function evaluateLoadCandidate(candidate: LoadCandidate): GateDecision {
   const reasons: string[] = [];
-  if (!candidate.docType || candidate.docType === 'UNKNOWN') reasons.push('Document type is unknown');
+  if (!SUPPORTED_DOCUMENT_TYPES.has(candidate.docType as Exclude<DockGuardDocType, 'UNKNOWN'>)) {
+    reasons.push('Document type is unsupported or unknown');
+  }
   if (!Number.isFinite(candidate.confidence) || candidate.confidence < 0.9 || candidate.confidence > 1) reasons.push('Extraction confidence is outside the automatic-commit threshold');
   if (!candidate.containerNumber || !hasGrounding(candidate.containerNumber)) {
     reasons.push('Container number is missing or lacks verifiable source evidence');
@@ -115,10 +155,11 @@ export function evaluateLoadCandidate(candidate: LoadCandidate): GateDecision {
   if (candidate.conflictingBolNumbers && new Set(candidate.conflictingBolNumbers.map((v) => v.trim()).filter(Boolean)).size > 1) {
     reasons.push('Conflicting BOL numbers require dispatcher review');
   }
-  if (!candidate.lastFreeDay) reasons.push('Last Free Day is missing; automated LFD actions are blocked');
-  else {
-    if (!hasGrounding(candidate.lastFreeDay)) reasons.push('Last Free Day lacks verifiable source evidence');
+  if (candidate.lastFreeDay) {
+    if (!hasGrounding(candidate.lastFreeDay)) reasons.push('Last Free Day lacks source evidence matching the extracted value');
     if (!isStrictCalendarDate(candidate.lastFreeDay.value)) reasons.push('Last Free Day must use a valid YYYY-MM-DD or MM/DD/YYYY calendar date');
+  } else if (candidate.docType === 'ARRIVAL_NOTICE') {
+    reasons.push('Arrival notice is missing a Last Free Day; automated LFD actions are blocked');
   }
   return reasons.length ? { action: 'HUMAN_REVIEW', reasons } : { action: 'AUTO_COMMIT', reasons: [] };
 }
