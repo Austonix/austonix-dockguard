@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, Request, Response } from 'express';
 import { Pool } from 'pg';
 import { Queue } from 'bullmq';
-import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createWebhookAuthMiddleware, requirePermission } from '../middleware/auth';
+import { AuthenticatedAgentRequest, WebhookAuthenticatedRequest, createAgentAuthMiddleware, createWebhookAuthMiddleware, requirePermission } from '../middleware/auth';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -21,10 +21,10 @@ export function createIngestionRouter(
   ingestQueue: Queue<IngestDocumentJob>
 ): Router {
   const router = Router();
-  const webhookAuth = createWebhookAuthMiddleware();
+  const webhookAuth = createWebhookAuthMiddleware(pool, 'INBOUND_EMAIL');
   const agentAuth = createAgentAuthMiddleware(pool);
 
-  router.post('/webhooks/inbound-email', webhookAuth, async (req: Request, res: Response) => {
+  router.post('/webhooks/inbound-email', webhookAuth, async (req: WebhookAuthenticatedRequest, res: Response) => {
     try {
       const messageId = String(req.body.messageId ?? '').trim();
       const toAddress = String(req.body.toAddress ?? '').trim().toLowerCase();
@@ -41,27 +41,50 @@ export function createIngestionRouter(
         return;
       }
 
-      const fleetSlug = slugMatch[1].toLowerCase();
-      const fleetRes = await pool.query<{ id: string }>(
-        `SELECT id FROM fleets WHERE slug = $1`,
-        [fleetSlug]
-      );
-
-      if (fleetRes.rowCount === 0) {
-        res.status(404).json({ error: `Unknown fleet slug: ${fleetSlug}` });
+      const auth = req.webhookAuth;
+      if (!auth?.fleetId || auth.purpose !== 'INBOUND_EMAIL') {
+        res.status(401).json({ error: 'Authenticated fleet webhook context required.' });
         return;
       }
 
-      const fleetId = fleetRes.rows[0].id;
+      // Recipient slug is a consistency check only. The webhook credential
+      // determines the tenant and cannot be redirected by changing the body.
+      const fleetRes = await pool.query<{ id: string; slug: string }>(
+        `SELECT id, slug FROM fleets WHERE id = $1`,
+        [auth.fleetId]
+      );
+      if (
+        fleetRes.rowCount !== 1 ||
+        fleetRes.rows[0].slug.toLowerCase() !== slugMatch[1].toLowerCase()
+      ) {
+        res.status(403).json({ error: 'Webhook recipient does not match its fleet credential.' });
+        return;
+      }
+
+      const fleetId = auth.fleetId;
+      const maxBase64Length = Math.ceil(MAX_UPLOAD_BYTES / 3) * 4;
+      if (!BASE64_PATTERN.test(pdfBase64) || pdfBase64.length > maxBase64Length) {
+        res.status(400).json({ error: 'A valid PDF within the 10 MB limit is required.' });
+        return;
+      }
       const fileBytes = Buffer.from(pdfBase64, 'base64');
+      if (
+        fileBytes.length === 0 ||
+        fileBytes.length > MAX_UPLOAD_BYTES ||
+        fileBytes.toString('base64') !== pdfBase64 ||
+        fileBytes.subarray(0, 5).toString('ascii') !== '%PDF-'
+      ) {
+        res.status(400).json({ error: 'A valid PDF within the 10 MB limit is required.' });
+        return;
+      }
       const digest = crypto.createHash('sha256').update(fileBytes).digest('hex');
       const idempotencyKey = messageId
         ? `email:${fleetId}:${messageId}`
         : `sha256:${fleetId}:${digest}`;
 
       const existing = await pool.query<{ id: string; extraction_status: string }>(
-        `SELECT id, extraction_status FROM inbound_documents WHERE idempotency_key = $1`,
-        [idempotencyKey]
+        `SELECT id, extraction_status FROM inbound_documents WHERE idempotency_key = $1 AND fleet_id = $2`,
+        [idempotencyKey, fleetId]
       );
 
       if ((existing.rowCount ?? 0) > 0) {
