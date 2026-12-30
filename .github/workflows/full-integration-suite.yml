@@ -111,7 +111,141 @@ jobs:
             ) THEN
               RAISE EXCEPTION 'Missing tenant-scoped trace idempotency constraint';
             END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'inbound_documents'::regclass
+                AND conname = 'inbound_documents_fleet_id_id_unique'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'agent_run_traces'::regclass
+                AND conname = 'agent_run_traces_fleet_id_id_unique'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'agent_run_traces'::regclass
+                AND conname = 'agent_run_traces_document_fleet_fk'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'extraction_field_evidence'::regclass
+                AND conname = 'extraction_field_evidence_document_fleet_fk'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'dispatcher_reviews'::regclass
+                AND conname = 'dispatcher_reviews_document_fleet_fk'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'tenant_cost_events'::regclass
+                AND conname = 'tenant_cost_events_run_fleet_fk'
+            ) THEN
+              RAISE EXCEPTION 'Missing fleet-aware composite ownership constraints';
+            END IF;
           END $$;
+          SQL
+      - name: Verify composite tenant references reject cross-fleet records
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $mig$
+          DECLARE
+            fleet_a UUID;
+            fleet_b UUID;
+            document_b UUID;
+            trace_b UUID;
+            prevented BOOLEAN;
+          BEGIN
+            INSERT INTO fleets (slug, name, dispatcher_email)
+            VALUES ('composite-fk-test-a', 'Composite FK Test A', 'fk-a@example.test')
+            RETURNING id INTO fleet_a;
+            INSERT INTO fleets (slug, name, dispatcher_email)
+            VALUES ('composite-fk-test-b', 'Composite FK Test B', 'fk-b@example.test')
+            RETURNING id INTO fleet_b;
+
+            INSERT INTO inbound_documents (idempotency_key, fleet_id, channel, attachment_url)
+            VALUES ('composite-fk-doc-b', fleet_b, 'TEST', 'https://invalid.test/doc.pdf')
+            RETURNING id INTO document_b;
+
+            prevented := FALSE;
+            BEGIN
+              INSERT INTO agent_run_traces (
+                fleet_id, document_id, idempotency_key, graph_version, prompt_version,
+                model_id, extractor_version, input_sha256, final_action
+              ) VALUES (
+                fleet_a, document_b, 'composite-fk-trace-a', 'g1', 'p1',
+                'test-model', 'e1', repeat('a', 64), 'HUMAN_REVIEW'
+              );
+            EXCEPTION WHEN foreign_key_violation THEN
+              prevented := TRUE;
+            END;
+            IF NOT prevented THEN
+              RAISE EXCEPTION 'Agent trace accepted a document from another fleet';
+            END IF;
+
+            prevented := FALSE;
+            BEGIN
+              INSERT INTO extraction_field_evidence (
+                fleet_id, document_id, field_name, field_value, source_type,
+                source_id, raw_text_snippet
+              ) VALUES (
+                fleet_a, document_b, 'containerNumber', 'CSQU3054383',
+                'email_header', 'test-source', 'CSQU3054383'
+              );
+            EXCEPTION WHEN foreign_key_violation THEN
+              prevented := TRUE;
+            END;
+            IF NOT prevented THEN
+              RAISE EXCEPTION 'Evidence accepted a document from another fleet';
+            END IF;
+
+            prevented := FALSE;
+            BEGIN
+              INSERT INTO dispatcher_reviews (fleet_id, document_id)
+              VALUES (fleet_a, document_b);
+            EXCEPTION WHEN foreign_key_violation THEN
+              prevented := TRUE;
+            END;
+            IF NOT prevented THEN
+              RAISE EXCEPTION 'Dispatcher review accepted a document from another fleet';
+            END IF;
+
+            INSERT INTO agent_run_traces (
+              fleet_id, idempotency_key, graph_version, prompt_version,
+              model_id, extractor_version, input_sha256, final_action
+            ) VALUES (
+              fleet_b, 'composite-fk-trace-b', 'g1', 'p1',
+              'test-model', 'e1', repeat('b', 64), 'HUMAN_REVIEW'
+            ) RETURNING id INTO trace_b;
+
+            prevented := FALSE;
+            BEGIN
+              INSERT INTO tenant_cost_events (fleet_id, run_id, component, amount_usd)
+              VALUES (fleet_a, trace_b, 'llm', 0.01);
+            EXCEPTION WHEN foreign_key_violation THEN
+              prevented := TRUE;
+            END;
+            IF NOT prevented THEN
+              RAISE EXCEPTION 'Cost event accepted a run from another fleet';
+            END IF;
+
+            DELETE FROM fleets WHERE id IN (fleet_a, fleet_b);
+          END $mig$;
+          SQL
+      - name: Verify versioned migration runner
+        run: |
+          npm run db:migrate
+          npm run db:migrate
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $mig$
+          BEGIN
+            IF (SELECT COUNT(*) FROM schema_migrations) <> 1 THEN
+              RAISE EXCEPTION 'Expected exactly one applied versioned migration';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM schema_migrations
+              WHERE version = '001'
+                AND file_name = '001_agentic_runtime.sql'
+                AND length(checksum_sha256) = 64
+            ) THEN
+              RAISE EXCEPTION 'Versioned migration ledger entry is missing or invalid';
+            END IF;
+          END $mig$;
           SQL
       - name: Run nine-layer runtime unit tests
         run: npm run test:agentic
