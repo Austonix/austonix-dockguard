@@ -2,7 +2,7 @@ name: DockGuard Full Integration Tests
 
 on:
   push:
-    branches: ["main", "security/**"]
+    branches: ["main", "security/**", "runtime/**"]
     paths:
       - "package.json"
       - "package-lock.json"
