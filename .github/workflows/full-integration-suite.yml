@@ -2,7 +2,7 @@ name: DockGuard Full Integration Tests
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "security/**"]
     paths:
       - "package.json"
       - "package-lock.json"
@@ -13,7 +13,7 @@ on:
       - "src/**/*.ts"
       - ".github/workflows/full-integration-suite.yml"
   pull_request:
-    branches: ["main"]
+    branches: ["main", "feat/agentic-nine-layer-runtime"]
   workflow_dispatch:
     inputs:
       port_timezone:
@@ -80,6 +80,16 @@ jobs:
           sudo apt-get install -y postgresql-client
       - name: Bootstrap base DockGuard schema
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
+      - name: Seed legacy API credential for migration verification
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO fleets (slug, name, dispatcher_email)
+          VALUES ('migration-auth-context-fixture', 'Migration Verification Fleet', 'migration-fixture@example.test');
+          INSERT INTO api_keys (fleet_id, key_hash, label, actor_role)
+          SELECT id, 'migration-auth-context-fixture-key-hash', 'legacy fixture', 'DISPATCHER'
+          FROM fleets
+          WHERE slug = 'migration-auth-context-fixture';
+          SQL
       - name: Apply agentic runtime migration
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_agentic_runtime.sql
       - name: Verify migration is idempotent
@@ -227,25 +237,64 @@ jobs:
             DELETE FROM fleets WHERE id IN (fleet_a, fleet_b);
           END $mig$;
           SQL
-      - name: Verify versioned migration runner
+      - name: Verify versioned migration runner and authenticated credential backfill
         run: |
           npm run db:migrate
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $verify$
+          DECLARE
+            fixture api_keys%ROWTYPE;
+          BEGIN
+            SELECT * INTO fixture
+            FROM api_keys
+            WHERE key_hash = 'migration-auth-context-fixture-key-hash';
+            IF fixture.id IS NULL THEN
+              RAISE EXCEPTION 'Legacy API-key fixture was not migrated';
+            END IF;
+            IF fixture.actor_id <> 'api-key:' || fixture.id::text THEN
+              RAISE EXCEPTION 'Legacy API-key actor identity was not backfilled';
+            END IF;
+            IF fixture.scopes <> ARRAY['documents:write', 'dashboard:read', 'agents:execute']::TEXT[] THEN
+              RAISE EXCEPTION 'Legacy dispatcher scopes were not backfilled narrowly';
+            END IF;
+            IF fixture.expires_at IS DISTINCT FROM fixture.created_at + INTERVAL '90 days' THEN
+              RAISE EXCEPTION 'Legacy API-key expiry was not backfilled from creation time';
+            END IF;
+          END $verify$;
+          UPDATE api_keys
+          SET scopes = '{}'::TEXT[]
+          WHERE key_hash = 'migration-auth-context-fixture-key-hash';
+          SQL
           npm run db:migrate
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
-          DO $mig$
+          DO $verify$
           BEGIN
-            IF (SELECT COUNT(*) FROM schema_migrations) <> 1 THEN
-              RAISE EXCEPTION 'Expected exactly one applied versioned migration';
+            IF EXISTS (
+              SELECT 1 FROM api_keys
+              WHERE key_hash = 'migration-auth-context-fixture-key-hash'
+                AND scopes <> '{}'::TEXT[]
+            ) THEN
+              RAISE EXCEPTION 'Migration rerun re-granted intentionally removed API-key scopes';
+            END IF;
+            IF (SELECT COUNT(*) FROM schema_migrations) <> 2 THEN
+              RAISE EXCEPTION 'Expected exactly two versioned migration ledger entries';
             END IF;
             IF NOT EXISTS (
               SELECT 1 FROM schema_migrations
               WHERE version = '001'
                 AND file_name = '001_agentic_runtime.sql'
                 AND length(checksum_sha256) = 64
+            ) OR NOT EXISTS (
+              SELECT 1 FROM schema_migrations
+              WHERE version = '002'
+                AND file_name = '002_authenticated_fleet_context.sql'
+                AND length(checksum_sha256) = 64
             ) THEN
-              RAISE EXCEPTION 'Versioned migration ledger entry is missing or invalid';
+              RAISE EXCEPTION 'Versioned migration ledger entries are missing or invalid';
             END IF;
-          END $mig$;
+          END $verify$;
+          DELETE FROM api_keys WHERE key_hash = 'migration-auth-context-fixture-key-hash';
+          DELETE FROM fleets WHERE slug = 'migration-auth-context-fixture';
           SQL
       - name: Run nine-layer runtime unit tests
         run: npm run test:agentic
