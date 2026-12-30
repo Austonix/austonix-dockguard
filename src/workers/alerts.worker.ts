@@ -9,6 +9,7 @@ export type AlertJobData =
   | { kind: 'MORNING_LFD_DIGEST'; digestDateIso?: string }
   | {
       kind: 'EMPTY_RETURN_REROUTE';
+      fleetId: string;
       terminal: string;
       carrier: string;
       rerouteTerminal: string;
@@ -64,6 +65,7 @@ export function startAlertsWorker(
 
       if (job.data.kind === 'EMPTY_RETURN_REROUTE') {
         await alertService.sendEmptyReturnRerouteAlerts({
+          fleetId: job.data.fleetId,
           terminal: job.data.terminal,
           carrier: job.data.carrier,
           rerouteTerminal: job.data.rerouteTerminal,
