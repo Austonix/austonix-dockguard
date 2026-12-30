@@ -37,9 +37,9 @@ npm run dev
 | SMS | Twilio (`TWILIO_*`). Logs to console when unset. |
 | Email | Postmark (`POSTMARK_*`). Logs to console when unset. |
 | Webhook auth | `DOCKGUARD_WEBHOOK_SECRET` → Bearer or `X-DockGuard-Signature: sha256=<hmac>` on USSD / email / QR |
-| Agent auth | `Authorization: Bearer dg_...` or `X-Api-Key` → `api_keys` table (sha256). Bootstrap via `DOCKGUARD_BOOTSTRAP_API_KEY` + `DOCKGUARD_BOOTSTRAP_FLEET_ID`. Dev allows body `fleetId` when secrets unset. |
+| Agent/API auth | `Authorization: Bearer dg_...` or `X-Api-Key` → active `api_keys` record (SHA-256 lookup). Fleet, actor and role are resolved from the credential record; callers cannot set them in request bodies. Credentials have role-bounded scopes, expiry and revocation. No bootstrap or body-fleet fallback is enabled. |
 
-In production (`NODE_ENV=production`) webhook and agent auth are required even if secrets are missing (503/401).
+In production (`NODE_ENV=production`) webhook authentication is required even if the shared secret is missing (503). Agent routes always require a valid, unexpired, non-revoked API key with the required scope (401/403). Legacy API keys are backfilled with a maximum 90-day lifetime from their original creation date; rotate keys that are expired or lack the required scope. The current shared-secret webhook middleware is not yet a provider-specific signature/replay defense and does not itself bind provider identity to a fleet. Do not treat the current USSD, QR or inbound-email webhook paths as production-hardened until provider verification, fleet mapping and replay controls are implemented.
 
 ## API Surface
 
@@ -48,10 +48,10 @@ In production (`NODE_ENV=production`) webhook and agent auth are required even i
 | POST | `/webhooks/ussd` | Africa's Talking / Twilio-style USSD webhook for `*384*77#` |
 | POST | `/api/gate-events/qr` | Record gate event from QR pass (GPS, photo, notes) |
 | POST | `/webhooks/inbound-email` | Accept forwarded DO / BOL / invoice PDFs |
-| POST | `/api/documents/upload` | Direct base64 PDF upload |
-| GET | `/api/fleets/:fleetId/dashboard` | Risk radar + disputes summary |
-| GET | `/api/agents` | List DockGuard agents + tool schemas (function-calling) |
-| POST | `/api/agents/:agentId/tools/:toolName` | Execute a tenant-scoped agent tool (API key or bootstrap auth) |
+| POST | `/api/documents/upload` | Authenticated dispatcher-only base64 PDF upload (10 MB maximum) |
+| GET | `/api/fleets/:fleetId/dashboard` | Authenticated fleet-scoped risk radar + disputes summary |
+| GET | `/api/agents` | Authenticated agent catalog + tool schemas (agents:execute scope) |
+| POST | `/api/agents/:agentId/tools/:toolName` | Execute a tenant-scoped agent tool (agents:execute scope) |
 | GET | `/health` | Liveness / readiness |
 
 ## Pilot Commercial Model
