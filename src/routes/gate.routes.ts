@@ -28,15 +28,16 @@ export function createGateRouter(pool: Pool): Router {
 
       const activeRes = await pool.query<{
         id: string;
+        fleet_id: string;
         container_number: string;
         terminal: string;
       }>(
-        `SELECT id, container_number, terminal
+        `SELECT id, fleet_id, container_number, terminal
          FROM containers
          WHERE assigned_driver_phone = $1
            AND status <> 'RETURNED'
          ORDER BY updated_at DESC
-         LIMIT 1`,
+         LIMIT 2`,
         [phoneNumber]
       );
 
@@ -45,6 +46,13 @@ export function createGateRouter(pool: Pool): Router {
           .status(200)
           .type('text/plain')
           .send('END No active DockGuard container found for this number.');
+        return;
+      }
+      if (activeRes.rowCount !== 1) {
+        res
+          .status(409)
+          .type('text/plain')
+          .send('END Multiple active fleet assignments found. Contact your fleet dispatcher.');
         return;
       }
 
@@ -74,10 +82,11 @@ export function createGateRouter(pool: Pool): Router {
         return;
       }
 
-      const idempotencyKey = `ussd:${sessionId}:${choice}`;
+      const idempotencyKey = `ussd:${container.fleet_id}:${sessionId}:${choice}`;
       const recordedAt = new Date().toISOString();
 
       const result = await gateService.recordEvent({
+        fleetId: container.fleet_id,
         idempotencyKey,
         containerId: container.id,
         eventType: selected.eventType,
@@ -115,8 +124,14 @@ export function createGateRouter(pool: Pool): Router {
         return;
       }
 
-      const passRes = await pool.query<{ id: string; assigned_driver_phone: string }>(
-        `SELECT id, assigned_driver_phone FROM containers WHERE qr_token = $1`,
+      const passRes = await pool.query<{
+        id: string;
+        fleet_id: string;
+        assigned_driver_phone: string;
+      }>(
+        `SELECT id, fleet_id, assigned_driver_phone
+         FROM containers
+         WHERE qr_token = $1`,
         [token]
       );
 
@@ -132,6 +147,7 @@ export function createGateRouter(pool: Pool): Router {
           : `qr:${token}:${eventType}:${recordedAt}`;
 
       const result = await gateService.recordEvent({
+        fleetId: container.fleet_id,
         idempotencyKey,
         containerId: container.id,
         eventType,

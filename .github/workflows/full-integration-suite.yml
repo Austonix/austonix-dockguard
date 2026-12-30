@@ -13,7 +13,7 @@ on:
       - "src/**/*.ts"
       - ".github/workflows/full-integration-suite.yml"
   pull_request:
-    branches: ["main", "feat/agentic-nine-layer-runtime"]
+    branches: ["main", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2"]
   workflow_dispatch:
     inputs:
       port_timezone:
@@ -276,8 +276,8 @@ jobs:
             ) THEN
               RAISE EXCEPTION 'Migration rerun re-granted intentionally removed API-key scopes';
             END IF;
-            IF (SELECT COUNT(*) FROM schema_migrations) <> 2 THEN
-              RAISE EXCEPTION 'Expected exactly two versioned migration ledger entries';
+            IF (SELECT COUNT(*) FROM schema_migrations) <> 3 THEN
+              RAISE EXCEPTION 'Expected exactly three versioned migration ledger entries';
             END IF;
             IF NOT EXISTS (
               SELECT 1 FROM schema_migrations
@@ -289,12 +289,127 @@ jobs:
               WHERE version = '002'
                 AND file_name = '002_authenticated_fleet_context.sql'
                 AND length(checksum_sha256) = 64
+            ) OR NOT EXISTS (
+              SELECT 1 FROM schema_migrations
+              WHERE version = '003'
+                AND file_name = '003_tenant_owned_events_disputes.sql'
+                AND length(checksum_sha256) = 64
             ) THEN
               RAISE EXCEPTION 'Versioned migration ledger entries are missing or invalid';
             END IF;
           END $verify$;
           DELETE FROM api_keys WHERE key_hash = 'migration-auth-context-fixture-key-hash';
           DELETE FROM fleets WHERE slug = 'migration-auth-context-fixture';
+          SQL
+      - name: Verify fleet-owned event, invoice, dispute and alert references
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $verify$
+          DECLARE
+            fleet_a UUID;
+            fleet_b UUID;
+            container_a UUID;
+            container_b UUID;
+            invoice_b UUID;
+            prevented BOOLEAN;
+          BEGIN
+            INSERT INTO fleets (slug, name, dispatcher_email)
+            VALUES ('tenant-relations-a', 'Tenant Relations A', 'relations-a@example.test')
+            RETURNING id INTO fleet_a;
+            INSERT INTO fleets (slug, name, dispatcher_email)
+            VALUES ('tenant-relations-b', 'Tenant Relations B', 'relations-b@example.test')
+            RETURNING id INTO fleet_b;
+
+            INSERT INTO containers (
+              fleet_id, container_number, terminal, carrier, qr_token, assigned_driver_phone
+            ) VALUES (
+              fleet_a, 'RELATIONSA000001', 'Barbours Cut', 'TEST-CARRIER', 'qr-relations-a', '+17135550001'
+            ) RETURNING id INTO container_a;
+            INSERT INTO containers (
+              fleet_id, container_number, terminal, carrier, qr_token, assigned_driver_phone
+            ) VALUES (
+              fleet_b, 'RELATIONSB000001', 'Barbours Cut', 'TEST-CARRIER', 'qr-relations-b', '+17135550002'
+            ) RETURNING id INTO container_b;
+
+            -- Same-fleet event is valid (positive control).
+            INSERT INTO gate_events (
+              fleet_id, idempotency_key, container_id, event_type, source
+            ) VALUES (
+              fleet_a, 'relations-positive-event-a', container_a, 'GATE_ARRIVAL', 'QR_PASS'
+            );
+
+            prevented := FALSE;
+            BEGIN
+              INSERT INTO gate_events (
+                fleet_id, idempotency_key, container_id, event_type, source
+              ) VALUES (
+                fleet_a, 'relations-cross-event-a', container_b, 'GATE_ARRIVAL', 'QR_PASS'
+              );
+            EXCEPTION WHEN foreign_key_violation THEN
+              prevented := TRUE;
+            END;
+            IF NOT prevented THEN
+              RAISE EXCEPTION 'Gate event accepted a container from another fleet';
+            END IF;
+
+            -- A valid Fleet B invoice is used to test the triple-key packet FK.
+            INSERT INTO carrier_invoices (
+              fleet_id, container_id, invoice_number, billing_party, charge_type,
+              billed_amount_usd, invoice_issued_at, last_charge_incurred_at
+            ) VALUES (
+              fleet_b, container_b, 'RELATIONS-INV-B', 'Test Carrier',
+              'DEMURRAGE', 100, NOW(), NOW()
+            ) RETURNING id INTO invoice_b;
+
+            prevented := FALSE;
+            BEGIN
+              INSERT INTO carrier_invoices (
+                fleet_id, container_id, invoice_number, billing_party, charge_type,
+                billed_amount_usd, invoice_issued_at, last_charge_incurred_at
+              ) VALUES (
+                fleet_a, container_b, 'RELATIONS-INV-CROSS', 'Test Carrier',
+                'DEMURRAGE', 100, NOW(), NOW()
+              );
+            EXCEPTION WHEN foreign_key_violation THEN
+              prevented := TRUE;
+            END;
+            IF NOT prevented THEN
+              RAISE EXCEPTION 'Carrier invoice accepted a container from another fleet';
+            END IF;
+
+            -- Container belongs to Fleet A while the referenced invoice belongs to Fleet B.
+            prevented := FALSE;
+            BEGIN
+              INSERT INTO dispute_packets (fleet_id, container_id, invoice_id)
+              VALUES (fleet_a, container_a, invoice_b);
+            EXCEPTION WHEN foreign_key_violation THEN
+              prevented := TRUE;
+            END;
+            IF NOT prevented THEN
+              RAISE EXCEPTION 'Dispute packet accepted an invoice from another fleet';
+            END IF;
+
+            -- Same-fleet dispute packet is valid (positive control).
+            INSERT INTO dispute_packets (fleet_id, container_id, invoice_id)
+            VALUES (fleet_b, container_b, invoice_b);
+
+            prevented := FALSE;
+            BEGIN
+              INSERT INTO alert_deliveries (
+                idempotency_key, fleet_id, container_id, alert_type, recipient, channel, message_body
+              ) VALUES (
+                'relations-cross-alert-a', fleet_a, container_b, 'EMPTY_RETURN_REROUTE',
+                '+17135550099', 'SMS', 'must not cross fleets'
+              );
+            EXCEPTION WHEN foreign_key_violation THEN
+              prevented := TRUE;
+            END;
+            IF NOT prevented THEN
+              RAISE EXCEPTION 'Alert delivery accepted a container from another fleet';
+            END IF;
+
+            DELETE FROM fleets WHERE id IN (fleet_a, fleet_b);
+          END $verify$;
           SQL
       - name: Run nine-layer runtime unit tests
         run: npm run test:agentic

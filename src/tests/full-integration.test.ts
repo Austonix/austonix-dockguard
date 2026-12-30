@@ -26,7 +26,7 @@ import {
   ExtractedDocFields,
 } from '../services/documentIngestion.service';
 import { NotificationSender } from '../services/alerts.service';
-import { ObjectStorageAdapter } from '../services/disputePacket.service';
+import { ObjectStorageAdapter, OsraDisputePacketService } from '../services/disputePacket.service';
 import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createFleetApiKey } from '../middleware/auth';
 
 const DATABASE_URL = process.env.DATABASE_URL ?? '';
@@ -462,6 +462,42 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     [driverPhone, createdContainer.id]
   );
 
+  // Fleet B intentionally reuses Fleet A's driver phone. USSD must fail closed
+  // rather than selecting an arbitrary tenant's container.
+  const fleetBDriverPhone = `+1713555${Math.floor(1000 + Math.random() * 8999)}`;
+  const fleetBContainerNumber = `FLEB${Math.floor(1000000 + Math.random() * 8999999)}`;
+  const fleetBContainerRes = await pool.query<{ id: string }>(
+    `INSERT INTO containers (
+       fleet_id, container_number, terminal, carrier, qr_token,
+       assigned_driver_phone, status, lfd_at, is_empty_return, daily_rate_usd
+     ) VALUES ($1, $2, 'Barbours Cut', 'CMA CGM', $3, $4, 'PULLED', $5, TRUE, 250)
+     RETURNING id`,
+    [fleetBId, fleetBContainerNumber, `qr-fleet-b-${runId}`, driverPhone, lfdSoon]
+  );
+  const fleetBContainerId = fleetBContainerRes.rows[0].id;
+
+  const ambiguousUssd = await fetch(`${baseUrl}/webhooks/ussd`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: `ussd-ambiguous-${runId}`,
+      phoneNumber: driverPhone,
+      text: '1',
+    }),
+  });
+  assert.equal(ambiguousUssd.status, 409);
+  const ambiguousEventCount = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM gate_events
+     WHERE fleet_id IN ($1, $2) AND driver_phone = $3`,
+    [fleetId, fleetBId, driverPhone]
+  );
+  assert.equal(Number(ambiguousEventCount.rows[0].count), 0);
+
+  await pool.query(
+    `UPDATE containers SET assigned_driver_phone = $1 WHERE id = $2 AND fleet_id = $3`,
+    [fleetBDriverPhone, fleetBContainerId, fleetBId]
+  );
+
   const ussdRes = await fetch(`${baseUrl}/webhooks/ussd`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -479,6 +515,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       token: createdContainer.qr_token,
+      fleetId: fleetBId,
       eventType: 'GATE_CLOSED_OR_REJECTED',
       gpsLat: 29.7592,
       gpsLng: -95.0124,
@@ -488,8 +525,14 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     }),
   });
   assert.equal(qrRes.status, 200);
-  const qrJson = (await qrRes.json()) as { newStatus: string };
+  const qrJson = (await qrRes.json()) as { newStatus: string; eventId: string };
   assert.equal(qrJson.newStatus, 'GATE_REJECTED');
+  const qrEventOwnership = await pool.query<{ fleet_id: string; container_id: string }>(
+    `SELECT fleet_id, container_id FROM gate_events WHERE id = $1`,
+    [qrJson.eventId]
+  );
+  assert.equal(qrEventOwnership.rows[0]?.fleet_id, fleetId);
+  assert.equal(qrEventOwnership.rows[0]?.container_id, createdContainer.id);
 
   await alertsQueue.add('morning-lfd-digest', {
     kind: 'MORNING_LFD_DIGEST',
@@ -498,6 +541,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
 
   await alertsQueue.add('empty-return-reroute', {
     kind: 'EMPTY_RETURN_REROUTE',
+    fleetId,
     terminal: 'Barbours Cut',
     carrier: 'CMA CGM',
     rerouteTerminal: 'Bayport Empty Yard',
@@ -515,6 +559,61 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
 
   assert.ok(sentEmails.some((e) => e.to === `ops-${runId}@drayage.test`));
   assert.ok(sentSms.some((s) => s.to === driverPhone && s.body.includes('REROUTE ALERT')));
+
+  const fleetBAfterReroute = await pool.query<{
+    reroute_terminal: string | null;
+    reroute_instructions: string | null;
+  }>(
+    `SELECT reroute_terminal, reroute_instructions
+     FROM containers
+     WHERE id = $1 AND fleet_id = $2`,
+    [fleetBContainerId, fleetBId]
+  );
+  assert.equal(fleetBAfterReroute.rows[0]?.reroute_terminal, null);
+  assert.equal(fleetBAfterReroute.rows[0]?.reroute_instructions, null);
+
+  const fleetBRerouteDeliveries = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM alert_deliveries
+     WHERE fleet_id = $1 AND alert_type = 'EMPTY_RETURN_REROUTE'`,
+    [fleetBId]
+  );
+  assert.equal(Number(fleetBRerouteDeliveries.rows[0].count), 0);
+
+  const fleetARerouteDeliveries = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM alert_deliveries
+     WHERE fleet_id = $1 AND alert_type = 'EMPTY_RETURN_REROUTE'`,
+    [fleetId]
+  );
+  assert.ok(Number(fleetARerouteDeliveries.rows[0].count) >= 1);
+
+  const fleetBInvoiceRes = await pool.query<{ id: string }>(
+    `INSERT INTO carrier_invoices (
+       fleet_id, container_id, invoice_number, billing_party, charge_type,
+       billed_amount_usd, invoice_issued_at, last_charge_incurred_at
+     ) VALUES ($1, $2, $3, 'CMA CGM America LLC', 'DETENTION_PER_DIEM', 250, NOW(), NOW())
+     RETURNING id`,
+    [fleetBId, fleetBContainerId, `INV-FLEET-B-${runId}`]
+  );
+  const objectsBeforeCrossFleetDispute = uploadedObjects.size;
+  const packetService = new OsraDisputePacketService(pool, storage);
+  await assert.rejects(
+    packetService.generatePacketForInvoice(fleetBInvoiceRes.rows[0].id, fleetId),
+    /not found/i
+  );
+  assert.equal(
+    uploadedObjects.size,
+    objectsBeforeCrossFleetDispute,
+    'cross-fleet dispute attempts must not write packet files'
+  );
+  const fleetBPacketCount = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM dispute_packets
+     WHERE fleet_id = $1 AND invoice_id = $2`,
+    [fleetBId, fleetBInvoiceRes.rows[0].id]
+  );
+  assert.equal(Number(fleetBPacketCount.rows[0].count), 0);
 
   const invUploadRes = await fetch(`${baseUrl}/api/documents/upload`, {
     method: 'POST',

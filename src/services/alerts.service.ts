@@ -150,12 +150,17 @@ export class DockGuardAlertService {
   }
 
   async sendEmptyReturnRerouteAlerts(params: {
+    fleetId: string;
     terminal: string;
     carrier: string;
     rerouteTerminal: string;
     rerouteInstructions: string;
     closureEpoch: string;
   }): Promise<{ alertedCount: number }> {
+    if (!params.fleetId?.trim()) {
+      throw new Error('A single authenticated fleet is required for reroute processing.');
+    }
+
     const { rows } = await this.pool.query<{
       id: string;
       fleet_id: string;
@@ -171,11 +176,12 @@ export class DockGuardAlertService {
          f.dispatcher_phone
        FROM containers c
        JOIN fleets f ON f.id = c.fleet_id
-       WHERE c.terminal = $1
-         AND c.carrier = $2
+       WHERE c.fleet_id = $1
+         AND c.terminal = $2
+         AND c.carrier = $3
          AND c.is_empty_return = TRUE
          AND c.status IN ('PULLED', 'AT_GATE', 'GATE_REJECTED')`,
-      [params.terminal, params.carrier]
+      [params.fleetId, params.terminal, params.carrier]
     );
 
     let alertedCount = 0;
@@ -186,15 +192,15 @@ export class DockGuardAlertService {
          SET reroute_terminal = $1,
              reroute_instructions = $2,
              updated_at = NOW()
-         WHERE id = $3`,
-        [params.rerouteTerminal, params.rerouteInstructions, c.id]
+         WHERE id = $3 AND fleet_id = $4`,
+        [params.rerouteTerminal, params.rerouteInstructions, c.id, params.fleetId]
       );
 
       const driverMsg =
         `DockGuard REROUTE ALERT: ${params.terminal} stopped accepting ${params.carrier} empties for ${c.container_number}. ` +
         `Reroute to ${params.rerouteTerminal}: ${params.rerouteInstructions}. Reply/log via *384*77# or QR pass.`;
 
-      const idemKey = `reroute:${c.id}:${params.closureEpoch}`;
+      const idemKey = `reroute:${params.fleetId}:${c.id}:${params.closureEpoch}`;
       const inserted = await this.recordDeliveryOnce({
         idempotencyKey: idemKey,
         fleetId: c.fleet_id,

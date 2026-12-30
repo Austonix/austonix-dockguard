@@ -11,7 +11,7 @@ on:
       - "scripts/**/*.ts"
       - ".github/workflows/ci-build-and-typecheck.yml"
   pull_request:
-    branches: ["main", "develop", "feat/agentic-nine-layer-runtime"]
+    branches: ["main", "develop", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2"]
   workflow_dispatch:
 
 permissions:
