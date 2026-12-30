@@ -123,9 +123,10 @@ export function evaluateLoadCandidate(candidate: LoadCandidate): GateDecision {
   return reasons.length ? { action: 'HUMAN_REVIEW', reasons } : { action: 'AUTO_COMMIT', reasons: [] };
 }
 
-export function createIdempotencyKey(parts: string[]): string {
+export function createIdempotencyKey(tenantId: string, parts: string[]): string {
+  if (typeof tenantId !== 'string' || !tenantId.trim()) throw new Error('Idempotency key requires an explicit tenant ID');
   if (!parts.length || parts.some((part) => typeof part !== 'string' || !part.trim())) throw new Error('Idempotency key parts must be non-empty strings');
-  return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+  return crypto.createHash('sha256').update(JSON.stringify([tenantId, ...parts])).digest('hex');
 }
 
 export function withinBudget(startedAt: number, budgetMs = DEFAULT_JOB_BUDGET_MS, now = Date.now()): boolean {
