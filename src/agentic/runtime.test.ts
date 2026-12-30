@@ -108,11 +108,11 @@ test('conflicting BOL values require dispatcher review', () => {
 });
 
 test('idempotency keys are deterministic, ordered and unambiguous', () => {
-  assert.equal(createIdempotencyKey(['fleet', 'container', 'alert']), createIdempotencyKey(['fleet', 'container', 'alert']));
-  assert.notEqual(createIdempotencyKey(['fleet', 'container', 'alert']), createIdempotencyKey(['other', 'container', 'alert']));
-  assert.notEqual(createIdempotencyKey(['a|b', 'c']), createIdempotencyKey(['a', 'b|c']));
-  assert.notEqual(createIdempotencyKey(['a', 'b']), createIdempotencyKey(['b', 'a']));
-  assert.throws(() => createIdempotencyKey(['fleet', '']), /non-empty/);
+  assert.equal(createIdempotencyKey('fleet', ['container', 'alert']), createIdempotencyKey('fleet', ['container', 'alert']));
+  assert.notEqual(createIdempotencyKey('fleet', ['container', 'alert']), createIdempotencyKey('other', ['container', 'alert']));
+  assert.notEqual(createIdempotencyKey('fleet', ['a|b', 'c']), createIdempotencyKey('fleet', ['a', 'b|c']));
+  assert.notEqual(createIdempotencyKey('fleet', ['a', 'b']), createIdempotencyKey('fleet', ['b', 'a']));
+  assert.throws(() => createIdempotencyKey('', ['alert']), /tenant ID/);\n  assert.throws(() => createIdempotencyKey('fleet', ['']), /non-empty/);
 });
 
 test('budget helper rejects expired, reversed and invalid budgets', () => {
