@@ -445,5 +445,7 @@ jobs:
           SQL
       - name: Run nine-layer runtime unit tests
         run: npm run test:agentic
+      - name: Verify independent API and worker entrypoints
+        run: npm run test:architecture
       - name: Run full application integration suite
         run: npm run test:integration
