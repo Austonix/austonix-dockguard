@@ -23,11 +23,11 @@ export const MAX_EXTRACTION_ATTEMPTS = 3;
 export const DEFAULT_JOB_BUDGET_MS = 30_000;
 
 export function isValidIso6346(container: string): boolean {
-  const normalized = container.replace(/\s|-/g, '').toUpperCase();
+  const normalized = container.replace(/[\\s-]/g, '').toUpperCase();
   if (!/^[A-Z]{3}[UJZ][0-9]{7}$/.test(normalized)) return false;
   const values: number[] = [];
   for (const char of normalized.slice(0, 4)) {
-    if (/\d/.test(char)) values.push(Number(char));
+    if (/\\d/.test(char)) values.push(Number(char));
     else {
       const raw = char.charCodeAt(0) - 55;
       values.push(raw + Math.floor((raw - 1) / 10));
@@ -45,7 +45,8 @@ export async function runBoundedExtractionLoop<T>(
   repair: (input: string, errors: string[], attempt: number) => Promise<string>,
   maxAttempts = MAX_EXTRACTION_ATTEMPTS
 ): Promise<ExtractionResult<T>> {
-  const cap = Math.max(1, Math.min(MAX_EXTRACTION_ATTEMPTS, Math.floor(maxAttempts)));
+  const requested = Number.isFinite(maxAttempts) ? Math.floor(maxAttempts) : MAX_EXTRACTION_ATTEMPTS;
+  const cap = Math.max(1, Math.min(MAX_EXTRACTION_ATTEMPTS, requested));
   let input = initialInput;
   let lastValue: T | null = null;
   let errors: string[] = [];
@@ -54,11 +55,18 @@ export async function runBoundedExtractionLoop<T>(
       const value = await extract(input, attempt);
       lastValue = value;
       errors = validate(value);
+      if (!Array.isArray(errors)) throw new Error('Validator must return an array of errors');
       if (errors.length === 0) return { exit: 'SUCCEEDED', value, attempts: attempt, errors: [] };
-      if (attempt < cap) input = await repair(input, errors, attempt);
     } catch (error) {
-      errors = [error instanceof Error ? error.message : 'Extraction attempt failed'];
-      if (attempt < cap) input = await repair(input, errors, attempt);
+      errors = [error instanceof Error ? error.message : 'Extraction or validation attempt failed'];
+    }
+    if (attempt < cap) {
+      try {
+        input = await repair(input, errors, attempt);
+      } catch (error) {
+        errors = [...errors, error instanceof Error ? `Repair failed: ${error.message}` : 'Repair failed'];
+        return { exit: 'FAILED_ESCALATE', value: lastValue, attempts: attempt, errors };
+      }
     }
   }
   return {
@@ -75,46 +83,91 @@ export type LoadCandidate = {
   containerNumber?: GroundedField<string> | null;
   bolNumber?: GroundedField<string> | null;
   lastFreeDay?: GroundedField<string> | null;
+  conflictingBolNumbers?: string[];
 };
 export type GateDecision =
   | { action: 'AUTO_COMMIT'; reasons: [] }
   | { action: 'HUMAN_REVIEW'; reasons: string[] };
 
 function hasGrounding(field: GroundedField<unknown> | null | undefined): boolean {
-  if (!field?.evidence?.sourceType || !field.evidence.sourceId || !field.evidence.rawText.trim()) return false;
-  if (field.evidence.sourceType === 'pdf_bbox') {
-    const box = field.evidence.bbox;
-    return Boolean(field.evidence.pageNumber && box && box.width > 0 && box.height > 0);
+  const evidence = field?.evidence;
+  if (!evidence?.sourceType || !evidence.sourceId?.trim() || !evidence.rawText?.trim()) return false;
+  if (evidence.sourceType === 'pdf_bbox') {
+    const box = evidence.bbox;
+    return Number.isInteger(evidence.pageNumber) && (evidence.pageNumber ?? 0) > 0 &&
+      Boolean(box && [box.x, box.y, box.width, box.height].every(Number.isFinite) &&
+      box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0 &&
+      box.x + box.width <= 1 && box.y + box.height <= 1);
   }
-  if (field.evidence.sourceType === 'email_header') return Boolean(field.evidence.lineReference);
-  return true;
+  if (evidence.sourceType === 'email_header') return Boolean(evidence.lineReference?.trim());
+  if (evidence.sourceType === 'terminal_api' || evidence.sourceType === 'dispatcher_override') {
+    return Boolean(evidence.verifiedBy?.trim());
+  }
+  return false;
+}
+
+function isStrictCalendarDate(value: string): boolean {
+  let year: number, month: number, day: number;
+  const iso = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(value);
+  const us = /^(\\d{2})\\/(\\d{2})\\/(\\d{4})$/.exec(value);
+  if (iso) [, year, month, day] = iso.map(Number) as [number, number, number, number];
+  else if (us) [, month, day, year] = us.map(Number) as [number, number, number, number];
+  else return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
 export function evaluateLoadCandidate(candidate: LoadCandidate): GateDecision {
   const reasons: string[] = [];
-  if (candidate.docType === 'UNKNOWN') reasons.push('Document type is unknown');
-  if (!Number.isFinite(candidate.confidence) || candidate.confidence < 0.9) reasons.push('Extraction confidence is below the automatic-commit threshold');
+  if (!candidate.docType || candidate.docType === 'UNKNOWN') reasons.push('Document type is unknown');
+  if (!Number.isFinite(candidate.confidence) || candidate.confidence < 0.9 || candidate.confidence > 1) reasons.push('Extraction confidence is outside the automatic-commit threshold');
   if (!candidate.containerNumber || !hasGrounding(candidate.containerNumber)) {
-    reasons.push('Container number is missing or lacks source evidence');
+    reasons.push('Container number is missing or lacks verifiable source evidence');
   } else if (!isValidIso6346(candidate.containerNumber.value)) {
     reasons.push('Container number failed ISO 6346 check-digit validation');
   }
-  if (candidate.bolNumber && !hasGrounding(candidate.bolNumber)) reasons.push('BOL number lacks source evidence');
-  if (candidate.lastFreeDay) {
-    if (!hasGrounding(candidate.lastFreeDay)) reasons.push('Last Free Day lacks source evidence');
-    if (Number.isNaN(Date.parse(candidate.lastFreeDay.value))) reasons.push('Last Free Day is not a valid date');
+  if (candidate.bolNumber && !hasGrounding(candidate.bolNumber)) reasons.push('BOL number lacks verifiable source evidence');
+  if (candidate.conflictingBolNumbers && new Set(candidate.conflictingBolNumbers.map((v) => v.trim()).filter(Boolean)).size > 1) {
+    reasons.push('Conflicting BOL numbers require dispatcher review');
   }
-  if (reasons.length) return { action: 'HUMAN_REVIEW', reasons };
-  return { action: 'AUTO_COMMIT', reasons: [] };
+  if (!candidate.lastFreeDay) reasons.push('Last Free Day is missing; automated LFD actions are blocked');
+  else {
+    if (!hasGrounding(candidate.lastFreeDay)) reasons.push('Last Free Day lacks verifiable source evidence');
+    if (!isStrictCalendarDate(candidate.lastFreeDay.value)) reasons.push('Last Free Day must use a valid YYYY-MM-DD or MM/DD/YYYY calendar date');
+  }
+  return reasons.length ? { action: 'HUMAN_REVIEW', reasons } : { action: 'AUTO_COMMIT', reasons: [] };
 }
 
 export function createIdempotencyKey(parts: string[]): string {
-  if (parts.some((part) => !part || !part.trim())) throw new Error('Idempotency key parts must be non-empty');
-  return crypto.createHash('sha256').update(parts.join('|')).digest('hex');
+  if (!parts.length || parts.some((part) => typeof part !== 'string' || !part.trim())) {
+    throw new Error('Idempotency key parts must be non-empty strings');
+  }
+  return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 export function withinBudget(startedAt: number, budgetMs = DEFAULT_JOB_BUDGET_MS, now = Date.now()): boolean {
-  return now - startedAt <= budgetMs;
+  return Number.isFinite(startedAt) && Number.isFinite(budgetMs) && budgetMs >= 0 &&
+    Number.isFinite(now) && now >= startedAt && now - startedAt <= budgetMs;
+}
+
+export async function runWithBudget<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  budgetMs = DEFAULT_JOB_BUDGET_MS,
+): Promise<T> {
+  if (!Number.isFinite(budgetMs) || budgetMs <= 0) throw new Error('Budget must be a positive finite number');
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(new Error('Agent job budget exceeded'));
+      reject(new Error('Agent job budget exceeded'));
+    }, budgetMs);
+  });
+  try {
+    return await Promise.race([operation(controller.signal), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export function frameUntrustedDocument(input: {
@@ -127,7 +180,7 @@ export function frameUntrustedDocument(input: {
     untrusted: {
       sourceId: input.sourceId,
       mimeType: input.mimeType,
-      content: input.text.replace(/\u0000/g, '').slice(0, 100_000),
+      content: input.text.replace(/\\u0000/g, '').slice(0, 100_000),
     },
   };
 }
@@ -148,7 +201,7 @@ export type CostRecord = {
 };
 
 export function validateCostRecord(record: CostRecord): void {
-  if (!record.fleetId || !record.runId) throw new Error('Cost record must be tenant and run scoped');
+  if (!record.fleetId?.trim() || !record.runId?.trim()) throw new Error('Cost record must be tenant and run scoped');
   if (!Number.isFinite(record.amountUsd) || record.amountUsd < 0) throw new Error('Cost must be a non-negative finite USD amount');
   if (!Number.isFinite(record.units) || record.units < 0) throw new Error('Units must be non-negative');
 }
