@@ -84,10 +84,62 @@ jobs:
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_agentic_runtime.sql
       - name: Verify agentic migration is idempotent
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_agentic_runtime.sql
+      - name: Seed legacy API credential for migration verification
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO fleets (slug, name, dispatcher_email)
+          VALUES ('migration-auth-context-fixture', 'Migration Verification Fleet', 'migration-fixture@example.test');
+          INSERT INTO api_keys (fleet_id, key_hash, label, actor_role)
+          SELECT id, 'migration-auth-context-fixture-key-hash', 'legacy fixture', 'DISPATCHER'
+          FROM fleets
+          WHERE slug = 'migration-auth-context-fixture';
+          SQL
       - name: Apply authenticated fleet context migration
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/002_authenticated_fleet_context.sql
+      - name: Verify legacy credential backfill
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $
+          DECLARE
+            fixture api_keys%ROWTYPE;
+          BEGIN
+            SELECT * INTO fixture
+            FROM api_keys
+            WHERE key_hash = 'migration-auth-context-fixture-key-hash';
+            IF fixture.id IS NULL THEN
+              RAISE EXCEPTION 'Legacy API-key fixture was not migrated';
+            END IF;
+            IF fixture.actor_id <> 'api-key:' || fixture.id::text THEN
+              RAISE EXCEPTION 'Legacy API-key actor identity was not backfilled';
+            END IF;
+            IF fixture.scopes <> ARRAY['documents:write', 'dashboard:read', 'agents:execute']::TEXT[] THEN
+              RAISE EXCEPTION 'Legacy dispatcher scopes were not backfilled narrowly';
+            END IF;
+            IF fixture.expires_at IS DISTINCT FROM fixture.created_at + INTERVAL '90 days' THEN
+              RAISE EXCEPTION 'Legacy API-key expiry was not backfilled from creation time';
+            END IF;
+          END $;
+          UPDATE api_keys
+          SET scopes = '{}'::TEXT[]
+          WHERE key_hash = 'migration-auth-context-fixture-key-hash';
+          SQL
       - name: Verify authenticated fleet context migration is idempotent
-        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/002_authenticated_fleet_context.sql
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/002_authenticated_fleet_context.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $
+          BEGIN
+            IF EXISTS (
+              SELECT 1 FROM api_keys
+              WHERE key_hash = 'migration-auth-context-fixture-key-hash'
+                AND scopes <> '{}'::TEXT[]
+            ) THEN
+              RAISE EXCEPTION 'Migration rerun re-granted intentionally removed API-key scopes';
+            END IF;
+          END $;
+          DELETE FROM api_keys WHERE key_hash = 'migration-auth-context-fixture-key-hash';
+          DELETE FROM fleets WHERE slug = 'migration-auth-context-fixture';
+          SQL
       - name: Verify agentic persistence objects and constraints
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
