@@ -208,8 +208,8 @@ export function createDockGuardAgentRegistry(
 
         await deps.disputeQueue.add(
           'generate-osra-packet',
-          { invoiceId: input.invoiceId },
-          { jobId: `invoice-${input.invoiceId}` }
+          { fleetId: ctx.fleetId, invoiceId: input.invoiceId },
+          { jobId: `dispute-${ctx.fleetId}-${input.invoiceId}` }
         );
 
         return {
@@ -321,67 +321,7 @@ export function createDockGuardAgentRegistry(
       },
     },
 
-    broadcast_empty_return_reroute: {
-      name: 'broadcast_empty_return_reroute',
-      description:
-        'Records a terminal/carrier empty-return closure and dispatches immediate SMS reroute alerts to affected active drivers.',
-      parametersSchema: {
-        type: 'object',
-        properties: {
-          terminal: { type: 'string' },
-          carrier: { type: 'string' },
-          rerouteTerminal: { type: 'string' },
-          rerouteInstructions: { type: 'string' },
-        },
-        required: ['terminal', 'carrier', 'rerouteTerminal', 'rerouteInstructions'],
-      },
-      async execute(
-        _ctx,
-        input: {
-          terminal: string;
-          carrier: string;
-          rerouteTerminal: string;
-          rerouteInstructions: string;
-        }
-      ) {
-        const closureEpoch = new Date().toISOString();
 
-        await deps.pool.query(
-          `INSERT INTO terminal_return_closures (
-             terminal, carrier, is_closed, reroute_terminal, reroute_instructions, updated_at
-           )
-           VALUES ($1, $2, TRUE, $3, $4, NOW())
-           ON CONFLICT (terminal, carrier) DO UPDATE SET
-             is_closed = TRUE,
-             reroute_terminal = EXCLUDED.reroute_terminal,
-             reroute_instructions = EXCLUDED.reroute_instructions,
-             updated_at = NOW()`,
-          [
-            input.terminal,
-            input.carrier,
-            input.rerouteTerminal,
-            input.rerouteInstructions,
-          ]
-        );
-
-        await deps.alertsQueue.add('empty-return-reroute', {
-          kind: 'EMPTY_RETURN_REROUTE',
-          terminal: input.terminal,
-          carrier: input.carrier,
-          rerouteTerminal: input.rerouteTerminal,
-          rerouteInstructions: input.rerouteInstructions,
-          closureEpoch,
-        });
-
-        return {
-          queued: true,
-          terminal: input.terminal,
-          carrier: input.carrier,
-          rerouteTerminal: input.rerouteTerminal,
-          closureEpoch,
-        };
-      },
-    },
   };
 
   const loadStatusNavigatorTools: Record<string, AgentToolDefinition<any, any>> = {
