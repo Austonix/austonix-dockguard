@@ -8,8 +8,10 @@ ALTER TABLE containers
   ADD COLUMN IF NOT EXISTS qr_token_revoked_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS qr_token_last_used_at TIMESTAMPTZ;
 
+-- Existing passes receive a seven-day transition window from migration
+-- time because the original container schema did not record QR issue time.
 UPDATE containers
-SET qr_token_expires_at = created_at + INTERVAL '7 days'
+SET qr_token_expires_at = NOW() + INTERVAL '7 days'
 WHERE qr_token_expires_at IS NULL;
 
 ALTER TABLE containers
