@@ -26,7 +26,7 @@ import {
 } from '../services/documentIngestion.service';
 import { NotificationSender } from '../services/alerts.service';
 import { ObjectStorageAdapter } from '../services/disputePacket.service';
-import { createFleetApiKey } from '../middleware/auth';
+import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createFleetApiKey } from '../middleware/auth';
 
 const DATABASE_URL = process.env.DATABASE_URL ?? '';
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
@@ -181,6 +181,21 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   app.use('/', createIngestionRouter(pool, storage, ingestionQueue));
   app.use('/', createDashboardRouter(pool));
 
+  // Test-only identity echo to prove request body identity cannot override
+  // the immutable server-resolved API-key context.
+  app.post(
+    '/__test/auth-context',
+    createAgentAuthMiddleware(pool),
+    (req: AuthenticatedAgentRequest, res) => {
+      res.status(200).json({
+        fleetId: req.agentAuth?.fleetId,
+        actorId: req.agentAuth?.actorId,
+        actorRole: req.agentAuth?.actorRole,
+        permissions: req.agentAuth?.permissions,
+      });
+    }
+  );
+
   const server = app.listen(0);
   const address = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${address.port}`;
@@ -231,6 +246,34 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     actorId: `dispatcher:${runId}`,
     actorRole: 'DISPATCHER',
   });
+
+  const identityProbe = await fetch(`${baseUrl}/__test/auth-context`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dispatcherCredential.rawKey}`,
+    },
+    body: JSON.stringify({
+      fleetId: fleetBId,
+      actorId: 'forged-actor',
+      actorRole: 'SYSTEM',
+    }),
+  });
+  assert.equal(identityProbe.status, 200);
+  const trustedIdentity = await identityProbe.json() as {
+    fleetId: string;
+    actorId: string;
+    actorRole: string;
+    permissions: string[];
+  };
+  assert.equal(trustedIdentity.fleetId, fleetId);
+  assert.equal(trustedIdentity.actorId, `dispatcher:${runId}`);
+  assert.equal(trustedIdentity.actorRole, 'DISPATCHER');
+  assert.deepEqual(trustedIdentity.permissions.sort(), [
+    'agents:execute',
+    'dashboard:read',
+    'documents:write',
+  ]);
   const driverCredential = await createFleetApiKey(pool, {
     fleetId,
     actorId: `driver:${runId}`,
