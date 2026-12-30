@@ -59,9 +59,9 @@ async function bootstrapWorkers(): Promise<void> {
 
       // Stop consuming first; close queues and shared connections afterwards.
       await Promise.all([
-        ingestionWorker.close(),
-        alertsWorker.close(),
-        disputeWorker.close(),
+        ingestionWorker!.close(),
+        alertsWorker!.close(),
+        disputeWorker!.close(),
       ]);
       await Promise.all([
         ingestionQueue.close(),
