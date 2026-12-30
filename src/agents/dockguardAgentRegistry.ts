@@ -539,6 +539,7 @@ export function createDockGuardAgentRegistry(
 
         const safeKey = input.idempotencyKey.replace(/:/g, '-');
         return gateService.recordEvent({
+          fleetId: ctx.fleetId,
           idempotencyKey: `agent-${ctx.fleetId}-${safeKey}`,
           containerId: containerRes.rows[0].id,
           eventType: input.eventType,
