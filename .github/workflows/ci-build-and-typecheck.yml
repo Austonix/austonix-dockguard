@@ -2,7 +2,7 @@ name: DockGuard CI — Typecheck, Unit Tests & Build
 
 on:
   push:
-    branches: ["main", "develop", "security/**"]
+    branches: ["main", "develop", "security/**", "runtime/**"]
     paths:
       - "package.json"
       - "package-lock.json"
