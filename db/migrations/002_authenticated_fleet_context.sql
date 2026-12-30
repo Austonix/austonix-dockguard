@@ -7,20 +7,21 @@ ALTER TABLE api_keys
   ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
 
--- Existing credentials receive a stable credential-level actor identity.
-UPDATE api_keys
-SET actor_id = 'api-key:' || id::text
-WHERE actor_id IS NULL OR BTRIM(actor_id) = '';
-
--- Preserve the existing role boundary while granting only the narrow scopes
--- needed by the existing dispatcher product routes. Unknown roles fail closed.
+-- Backfill only legacy keys (identified by the newly added NULL actor_id).
+-- This predicate is stable on rerun, so later intentional scope revocations are
+-- never overwritten by the idempotent migration.
 UPDATE api_keys
 SET scopes = CASE actor_role
   WHEN 'DISPATCHER' THEN ARRAY['documents:write', 'dashboard:read', 'agents:execute']::TEXT[]
   WHEN 'DRIVER' THEN ARRAY['gate-events:write']::TEXT[]
   ELSE ARRAY[]::TEXT[]
 END
-WHERE COALESCE(CARDINALITY(scopes), 0) = 0;
+WHERE actor_id IS NULL;
+
+-- Existing credentials receive a stable credential-level actor identity.
+UPDATE api_keys
+SET actor_id = 'api-key:' || id::text
+WHERE actor_id IS NULL OR BTRIM(actor_id) = '';
 
 -- Existing keys expire 90 days after their original creation date.
 -- Keys already older than that are expired immediately and must be rotated.
