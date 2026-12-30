@@ -6,12 +6,15 @@
   "type": "commonjs",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "dev:worker": "tsx watch src/worker.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
+    "start:worker": "node dist/worker.js",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:webhook-credential": "tsx scripts/create-webhook-credential.ts",
     "db:webhook-revoke": "tsx scripts/revoke-webhook-credential.ts",
     "test:agentic": "tsx --test src/agentic/runtime.test.ts",
+    "test:architecture": "tsx --test src/tests/entrypoint-separation.test.ts",
     "test:integration": "tsx --test src/tests/full-integration.test.ts"
   },
   "dependencies": {
