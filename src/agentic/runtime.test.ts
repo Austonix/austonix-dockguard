@@ -100,7 +100,7 @@ test('grounded values must be present in the cited source evidence', () => {
   assert.equal(evaluateLoadCandidate(normalizedContainer).action, 'AUTO_COMMIT');
 });
 
-test('document type is restricted to the application's supported extraction types', () => {
+test("document type is restricted to supported extraction types", () => {
   for (const docType of ['DELIVERY_ORDER', 'BILL_OF_LADING', 'ARRIVAL_NOTICE', 'CARRIER_INVOICE']) {
     const candidate = validCandidate();
     candidate.docType = docType;
