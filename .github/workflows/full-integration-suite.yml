@@ -2,7 +2,7 @@ name: DockGuard Full Integration Tests
 
 on:
   push:
-    branches: ["main", "security/**"]
+    branches: ["main", "security/**", "runtime/**"]
     paths:
       - "package.json"
       - "package-lock.json"
@@ -14,7 +14,7 @@ on:
       - "scripts/**/*.ts"
       - ".github/workflows/full-integration-suite.yml"
   pull_request:
-    branches: ["main", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2", "security/slice-b-tenant-owned-events-disputes"]
+    branches: ["main", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2", "security/slice-b-tenant-owned-events-disputes", "security/slice-c-webhook-and-qr-credentials", "runtime/separate-api-and-workers"]
   workflow_dispatch:
     inputs:
       port_timezone:
@@ -445,5 +445,7 @@ jobs:
           SQL
       - name: Run nine-layer runtime unit tests
         run: npm run test:agentic
+      - name: Verify independent API and worker entrypoints
+        run: npm run test:architecture
       - name: Run full application integration suite
         run: npm run test:integration

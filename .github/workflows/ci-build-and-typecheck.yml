@@ -2,7 +2,7 @@ name: DockGuard CI — Typecheck, Unit Tests & Build
 
 on:
   push:
-    branches: ["main", "develop", "security/**"]
+    branches: ["main", "develop", "security/**", "runtime/**"]
     paths:
       - "package.json"
       - "package-lock.json"
@@ -11,7 +11,7 @@ on:
       - "scripts/**/*.ts"
       - ".github/workflows/ci-build-and-typecheck.yml"
   pull_request:
-    branches: ["main", "develop", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2", "security/slice-b-tenant-owned-events-disputes"]
+    branches: ["main", "develop", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2", "security/slice-b-tenant-owned-events-disputes", "security/slice-c-webhook-and-qr-credentials", "runtime/separate-api-and-workers"]
   workflow_dispatch:
 
 permissions:
@@ -40,6 +40,8 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Run nine-layer runtime unit tests
         run: npm run test:agentic
+      - name: Verify independent API and worker entrypoints
+        run: npm run test:architecture
       - name: Typecheck TypeScript sources
         run: npx tsc --noEmit -p tsconfig.json
       - name: Typecheck database and webhook provisioning scripts
