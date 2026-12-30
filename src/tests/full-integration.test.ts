@@ -27,7 +27,7 @@ import {
 } from '../services/documentIngestion.service';
 import { NotificationSender } from '../services/alerts.service';
 import { ObjectStorageAdapter, OsraDisputePacketService } from '../services/disputePacket.service';
-import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createFleetApiKey, createFleetWebhookCredential, WebhookPurpose } from '../middleware/auth';
+import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createFleetApiKey, createFleetWebhookCredential } from '../middleware/auth';
 
 const DATABASE_URL = process.env.DATABASE_URL ?? '';
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
@@ -268,6 +268,16 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     [expiredWebhook.credentialId]
   );
 
+  const revokedWebhook = await createFleetWebhookCredential(pool, {
+    fleetId, purpose: 'INBOUND_EMAIL', label: `revoked-${runId}`,
+  });
+  await pool.query(
+    `UPDATE fleet_webhook_credentials
+     SET is_active = FALSE, revoked_at = NOW()
+     WHERE id = $1`,
+    [revokedWebhook.credentialId]
+  );
+
   const dispatcherCredential = await createFleetApiKey(pool, {
     fleetId,
     actorId: `dispatcher:${runId}`,
@@ -479,6 +489,13 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   });
   assert.equal(expiredEmail.status, 401);
 
+  const revokedEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(revokedWebhook.rawToken) },
+    body: JSON.stringify(emailPayload),
+  });
+  assert.equal(revokedEmail.status, 401);
+
   const staleEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
     method: 'POST',
     headers: {
@@ -514,6 +531,11 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     body: JSON.stringify(emailPayload),
   });
   assert.equal(emailRes.status, 202);
+  const webhookUse = await pool.query<{ last_used_at: Date | null }>(
+    `SELECT last_used_at FROM fleet_webhook_credentials WHERE id = $1`,
+    [inboundWebhook.credentialId]
+  );
+  assert.ok(webhookUse.rows[0]?.last_used_at);
 
   const replayedEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
     method: 'POST',
@@ -579,8 +601,8 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
        COUNT(*) FILTER (WHERE fleet_id = $1)::text AS fleet_a_count,
        COUNT(*) FILTER (WHERE fleet_id = $2)::text AS fleet_b_count
      FROM gate_events
-     WHERE driver_phone = $3 AND idempotency_key LIKE $4`,
-    [fleetId, fleetBId, driverPhone, `ussd:${fleetId}:%`]
+     WHERE driver_phone = $3 AND idempotency_key LIKE 'ussd:%'`,
+    [fleetId, fleetBId, driverPhone]
   );
   assert.equal(Number(fleetScopedEventCounts.rows[0].fleet_a_count), 1);
   assert.equal(Number(fleetScopedEventCounts.rows[0].fleet_b_count), 0);
@@ -667,6 +689,15 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     }
   );
   assert.equal(crossFleetRotate.status, 404);
+
+  const driverRotate = await fetch(
+    `${baseUrl}/api/fleets/${fleetId}/containers/${createdContainer.id}/qr-pass/rotate`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${driverCredential.rawKey}` },
+    }
+  );
+  assert.equal(driverRotate.status, 403);
 
   const rotatePass = await fetch(
     `${baseUrl}/api/fleets/${fleetId}/containers/${createdContainer.id}/qr-pass/rotate`,
