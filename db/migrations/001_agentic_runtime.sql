@@ -18,8 +18,7 @@ CREATE TABLE IF NOT EXISTS agent_run_traces (
   final_action TEXT NOT NULL,
   duration_ms INTEGER,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (fleet_id, idempotency_key),
-  UNIQUE (fleet_id, id)
+  UNIQUE (fleet_id, idempotency_key)
 );
 
 CREATE TABLE IF NOT EXISTS extraction_field_evidence (
@@ -92,7 +91,7 @@ CREATE TABLE IF NOT EXISTS tenant_cost_events (
 -- Fleet-aware references prevent evidence and cost rows from attaching
 -- to records owned by another fleet. The parent composite keys also support
 -- the application-level ownership invariant before RLS is enabled.
-DO $
+DO $mig$
 BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint
@@ -159,7 +158,7 @@ BEGIN
       REFERENCES agent_run_traces (fleet_id, id)
       ON DELETE SET NULL (run_id);
   END IF;
-END $;
+END $mig$;
 
 CREATE INDEX IF NOT EXISTS idx_agent_traces_fleet_created ON agent_run_traces(fleet_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_field_evidence_document ON extraction_field_evidence(fleet_id, document_id, field_name);
