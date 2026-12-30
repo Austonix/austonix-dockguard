@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Router, Request, Response } from 'express';
+import { Router, Response } from 'express';
 import { Pool } from 'pg';
 import { Queue } from 'bullmq';
 import { AuthenticatedAgentRequest, WebhookAuthenticatedRequest, createAgentAuthMiddleware, createWebhookAuthMiddleware, requirePermission } from '../middleware/auth';
@@ -31,7 +31,11 @@ export function createIngestionRouter(
       const fromEmail = String(req.body.fromEmail ?? '').trim();
       const subject = String(req.body.subject ?? '').trim();
       const pdfBase64 = String(req.body.pdfBase64 ?? '').trim();
-      const mimeType = String(req.body.mimeType ?? 'application/pdf').trim();
+      const mimeType = String(req.body.mimeType ?? 'application/pdf').trim().toLowerCase();
+      if (mimeType !== 'application/pdf') {
+        res.status(400).json({ error: 'Only application/pdf documents are accepted.' });
+        return;
+      }
 
       const slugMatch = toAddress.match(/^dispatch@([a-z0-9-]+)\.dockguard\.ai$/i);
       if (!slugMatch || !pdfBase64) {
@@ -98,7 +102,7 @@ export function createIngestionRouter(
       }
 
       const storageKey = `inbound/${fleetId}/${digest}.pdf`;
-      const attachmentUrl = await storage.uploadFile(storageKey, fileBytes, mimeType);
+      const attachmentUrl = await storage.uploadFile(storageKey, fileBytes, 'application/pdf');
 
       const docRes = await pool.query<{ id: string }>(
         `INSERT INTO inbound_documents (
@@ -114,7 +118,7 @@ export function createIngestionRouter(
          )
          VALUES ($1, $2, 'EMAIL_FORWARD', $3, $4, $5, $6, 'UNKNOWN', 'QUEUED')
          RETURNING id`,
-        [idempotencyKey, fleetId, fromEmail || null, subject || null, attachmentUrl, mimeType]
+        [idempotencyKey, fleetId, fromEmail || null, subject || null, attachmentUrl, 'application/pdf']
       );
 
       const documentId = docRes.rows[0].id;
