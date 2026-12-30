@@ -43,6 +43,6 @@ jobs:
       - name: Typecheck TypeScript sources
         run: npx tsc --noEmit -p tsconfig.json
       - name: Typecheck database and webhook provisioning scripts
-        run: npx tsc --noEmit --target ES2022 --module CommonJS --moduleResolution Node --strict --esModuleInterop --skipLibCheck scripts/migrate.ts scripts/create-webhook-credential.ts
+        run: npx tsc --noEmit --target ES2022 --module CommonJS --moduleResolution Node --strict --esModuleInterop --skipLibCheck scripts/migrate.ts scripts/create-webhook-credential.ts scripts/revoke-webhook-credential.ts
       - name: Build production bundle
         run: npm run build
