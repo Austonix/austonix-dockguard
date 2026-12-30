@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { withFleetTransaction } from '../db/tenantTransaction';
 
 export type RiskLevel = 'CRITICAL' | 'HIGH' | 'WATCH' | 'NORMAL';
 
@@ -173,8 +174,11 @@ export class DockGuardDashboardService {
       LIMIT 50
     `;
 
-    const [containersRes, disputesRes] = await Promise.all([
-      this.pool.query<{
+    const [containersRes, disputesRes] = await withFleetTransaction(
+      this.pool,
+      fleetId,
+      (client) => Promise.all([
+      client.query<{
         id: string;
         container_number: string;
         terminal: string;
@@ -190,7 +194,7 @@ export class DockGuardDashboardService {
         last_event_at: string | null;
         rejection_count: number;
       }>(containersSql, params),
-      this.pool.query<{
+      client.query<{
         packet_id: string;
         invoice_id: string;
         invoice_number: string;
@@ -205,7 +209,8 @@ export class DockGuardDashboardService {
         packet_pdf_url: string | null;
         generated_at: string | null;
       }>(disputesSql, [fleetId]),
-    ]);
+      ])
+    );
 
     const riskRadar: RiskRadarContainer[] = containersRes.rows.map((row) => {
       const dailyRateUsd = Number(row.daily_rate_usd || 225);
