@@ -60,63 +60,173 @@ function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export type WebhookPurpose = 'INBOUND_EMAIL' | 'USSD' | 'QR';
+
+export interface WebhookAuthContext {
+  readonly fleetId: string;
+  readonly credentialId: string;
+  readonly purpose: WebhookPurpose;
+}
+
+export interface WebhookAuthenticatedRequest extends Request {
+  webhookAuth?: WebhookAuthContext;
+}
+
+export async function createFleetWebhookCredential(
+  pool: Pool,
+  params: {
+    fleetId: string;
+    purpose: WebhookPurpose;
+    label: string;
+    expiresInDays?: number;
+  }
+): Promise<{ credentialId: string; rawToken: string; expiresAt: string }> {
+  if (!params.fleetId?.trim() || !params.label?.trim()) {
+    throw new Error('Fleet ID and webhook credential label are required.');
+  }
+  if (!['INBOUND_EMAIL', 'USSD', 'QR'].includes(params.purpose)) {
+    throw new Error('Unsupported webhook purpose.');
+  }
+  const expiresInDays = params.expiresInDays ?? 90;
+  if (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 365) {
+    throw new Error('Webhook credential expiry must be between 1 and 365 days.');
+  }
+
+  const rawToken = `dgwh_${crypto.randomBytes(32).toString('base64url')}`;
+  const tokenHash = hashApiKey(rawToken);
+  const result = await pool.query<{ id: string; expires_at: string }>(
+    `INSERT INTO fleet_webhook_credentials
+       (fleet_id, purpose, label, token_hash, expires_at)
+     VALUES ($1, $2, $3, $4, NOW() + ($5::int * INTERVAL '1 day'))
+     RETURNING id, expires_at`,
+    [params.fleetId, params.purpose, params.label.trim(), tokenHash, expiresInDays]
+  );
+
+  return {
+    credentialId: result.rows[0].id,
+    rawToken,
+    expiresAt: result.rows[0].expires_at,
+  };
+}
+
 /**
- * Shared webhook authentication retained for the current provider adapters.
- * Provider signature verification and provider-to-fleet identity mapping are
- * separate security work; this middleware does not establish fleet identity.
+ * Authenticates a single-fleet webhook credential and rejects stale or replayed
+ * requests. This is DockGuard's normalized gateway contract; it does not claim
+ * to validate a third-party provider's native signature. Providers unable to
+ * send these headers must use a trusted relay that verifies their native
+ * signature and forwards this credential + timestamp + nonce contract.
  */
-export function createWebhookAuthMiddleware() {
-  const secret = process.env.DOCKGUARD_WEBHOOK_SECRET?.trim() ?? '';
-  const requireAuth =
-    process.env.DOCKGUARD_REQUIRE_WEBHOOK_AUTH === 'true' ||
-    process.env.NODE_ENV === 'production';
-
-  return (req: Request, res: Response, next: NextFunction): void => {
-    if (!secret) {
-      if (requireAuth) {
-        res.status(503).json({ error: 'Webhook authentication is not configured.' });
-        return;
-      }
-      next();
-      return;
-    }
-
+export function createWebhookAuthMiddleware(
+  pool: Pool,
+  expectedPurpose: WebhookPurpose
+): RequestHandler {
+  return async (
+    req: WebhookAuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
     const authHeader = String(req.headers.authorization ?? '');
-    if (authHeader.toLowerCase().startsWith('bearer ')) {
-      const token = authHeader.slice(7).trim();
-      if (safeEqual(token, secret)) {
-        next();
-        return;
-      }
-    }
+    const rawToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : String(req.headers['x-dockguard-webhook-key'] ?? '').trim();
+    const timestampHeader = String(req.headers['x-dockguard-timestamp'] ?? '').trim();
+    const nonce = String(req.headers['x-dockguard-nonce'] ?? '').trim();
+    const timestamp = Number(timestampHeader);
+    const nowSeconds = Math.floor(Date.now() / 1000);
 
-    const signatureHeader = String(
-      req.headers['x-dockguard-signature'] ?? req.headers['x-signature'] ?? ''
-    ).trim();
-
-    if (signatureHeader) {
-      const payload = typeof req.body === 'string'
-        ? req.body
-        : JSON.stringify(req.body ?? {});
-      const expected = 'sha256=' +
-        crypto.createHmac('sha256', secret).update(payload).digest('hex');
-      if (safeEqual(signatureHeader, expected)) {
-        next();
-        return;
-      }
-    }
-
-    const bodyToken = String(
-      (req.body as Record<string, unknown>)?.webhookToken ??
-      (req.body as Record<string, unknown>)?.apiKey ??
-      ''
-    ).trim();
-    if (bodyToken && safeEqual(bodyToken, secret)) {
-      next();
+    if (
+      !rawToken ||
+      !/^\d{10}$/.test(timestampHeader) ||
+      !Number.isSafeInteger(timestamp) ||
+      Math.abs(nowSeconds - timestamp) > 300 ||
+      !/^[A-Za-z0-9_-]{16,128}$/.test(nonce)
+    ) {
+      res.status(401).json({ error: 'Webhook credentials, timestamp or nonce are invalid.' });
       return;
     }
 
-    res.status(401).json({ error: 'Unauthorized webhook request.' });
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const credentialRes = await client.query<{
+        id: string;
+        fleet_id: string;
+      }>(
+        `SELECT id, fleet_id
+         FROM fleet_webhook_credentials
+         WHERE token_hash = $1
+           AND purpose = $2
+           AND is_active = TRUE
+           AND revoked_at IS NULL
+           AND expires_at > NOW()
+         LIMIT 1
+         FOR UPDATE`,
+        [hashApiKey(rawToken), expectedPurpose]
+      );
+
+      if ((credentialRes.rowCount ?? 0) !== 1) {
+        await client.query('ROLLBACK');
+        res.status(401).json({ error: 'Invalid or expired webhook credential.' });
+        return;
+      }
+
+      const credential = credentialRes.rows[0];
+
+      await client.query(
+        `DELETE FROM webhook_request_nonces
+         WHERE credential_id = $1 AND expires_at < NOW()`,
+        [credential.id]
+      );
+
+      const nonceRes = await client.query(
+        `INSERT INTO webhook_request_nonces
+           (credential_id, nonce, signed_at, expires_at)
+         VALUES ($1, $2, to_timestamp($3), NOW() + INTERVAL '10 minutes')
+         ON CONFLICT (credential_id, nonce) DO NOTHING
+         RETURNING nonce`,
+        [credential.id, nonce, timestamp]
+      );
+
+      if ((nonceRes.rowCount ?? 0) !== 1) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'Webhook request replay detected.' });
+        return;
+      }
+
+      const used = await client.query(
+        `UPDATE fleet_webhook_credentials
+         SET last_used_at = NOW()
+         WHERE id = $1
+           AND is_active = TRUE
+           AND revoked_at IS NULL
+           AND expires_at > NOW()
+         RETURNING id`,
+        [credential.id]
+      );
+      if ((used.rowCount ?? 0) !== 1) {
+        await client.query('ROLLBACK');
+        res.status(401).json({ error: 'Invalid or expired webhook credential.' });
+        return;
+      }
+
+      await client.query('COMMIT');
+      req.webhookAuth = Object.freeze({
+        fleetId: credential.fleet_id,
+        credentialId: credential.id,
+        purpose: expectedPurpose,
+      });
+      next();
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      console.error(
+        '[Webhook Auth Error]',
+        error instanceof Error ? error.message : 'Webhook authentication failed'
+      );
+      res.status(503).json({ error: 'Webhook authentication service unavailable.' });
+    } finally {
+      client.release();
+    }
   };
 }
 
