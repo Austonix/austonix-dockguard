@@ -64,6 +64,9 @@ export function startAlertsWorker(
       }
 
       if (job.data.kind === 'EMPTY_RETURN_REROUTE') {
+        if (!job.data.fleetId?.trim()) {
+          throw new Error('Reroute job is missing its required fleet context.');
+        }
         await alertService.sendEmptyReturnRerouteAlerts({
           fleetId: job.data.fleetId,
           terminal: job.data.terminal,
