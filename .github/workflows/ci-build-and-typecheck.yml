@@ -1,4 +1,4 @@
-name: DockGuard CI — Typecheck & Build
+name: DockGuard CI — Typecheck, Unit Tests & Build
 
 on:
   push:
@@ -22,27 +22,24 @@ concurrency:
 
 jobs:
   build:
-    name: Typecheck & Compile TypeScript
+    name: Agentic Unit Tests, Typecheck & Build
     runs-on: ubuntu-latest
     defaults:
       run:
         shell: bash
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
-
       - name: Install dependencies
         run: npm install --no-audit --no-fund
-
+      - name: Run nine-layer runtime unit tests
+        run: npm run test:agentic
       - name: Typecheck TypeScript sources
         run: npx tsc --noEmit -p tsconfig.json
-
       - name: Build production bundle
         run: npm run build
