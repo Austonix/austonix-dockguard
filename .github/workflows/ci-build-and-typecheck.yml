@@ -40,6 +40,8 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Run nine-layer runtime unit tests
         run: npm run test:agentic
+      - name: Verify independent API and worker entrypoints
+        run: npm run test:architecture
       - name: Typecheck TypeScript sources
         run: npx tsc --noEmit -p tsconfig.json
       - name: Typecheck database and webhook provisioning scripts
