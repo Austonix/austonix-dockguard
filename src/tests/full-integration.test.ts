@@ -8,6 +8,7 @@ import IORedis from 'ioredis';
 import { createGateRouter } from '../routes/gate.routes';
 import { createIngestionRouter } from '../routes/ingestion.routes';
 import { createDashboardRouter } from '../routes/dashboard.routes';
+import { createAgentsRouter } from '../routes/agents.routes';
 import {
   createIngestionQueue,
   startDocumentIngestionWorker,
@@ -25,7 +26,8 @@ import {
   ExtractedDocFields,
 } from '../services/documentIngestion.service';
 import { NotificationSender } from '../services/alerts.service';
-import { ObjectStorageAdapter } from '../services/disputePacket.service';
+import { ObjectStorageAdapter, OsraDisputePacketService } from '../services/disputePacket.service';
+import { AuthenticatedAgentRequest, createAgentAuthMiddleware, createFleetApiKey } from '../middleware/auth';
 
 const DATABASE_URL = process.env.DATABASE_URL ?? '';
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
@@ -179,12 +181,29 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   app.use('/', createGateRouter(pool));
   app.use('/', createIngestionRouter(pool, storage, ingestionQueue));
   app.use('/', createDashboardRouter(pool));
+  app.use('/', createAgentsRouter(pool, alertsQueue, disputeQueue));
+
+  // Test-only identity echo to prove request body identity cannot override
+  // the immutable server-resolved API-key context.
+  app.post(
+    '/__test/auth-context',
+    createAgentAuthMiddleware(pool),
+    (req: AuthenticatedAgentRequest, res) => {
+      res.status(200).json({
+        fleetId: req.agentAuth?.fleetId,
+        actorId: req.agentAuth?.actorId,
+        actorRole: req.agentAuth?.actorRole,
+        permissions: req.agentAuth?.permissions,
+      });
+    }
+  );
 
   const server = app.listen(0);
   const address = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   let fleetId = '';
+  let fleetBId = '';
 
   t.after(async () => {
     server.close();
@@ -198,9 +217,10 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
       alertsQueue.close(),
       disputeQueue.close(),
     ]);
-    if (fleetId) {
-      await pool.query(`DELETE FROM alert_deliveries WHERE fleet_id = $1`, [fleetId]);
-      await pool.query(`DELETE FROM fleets WHERE id = $1`, [fleetId]);
+    if (fleetId || fleetBId) {
+      const fleetIds = [fleetId, fleetBId].filter(Boolean);
+      await pool.query(`DELETE FROM alert_deliveries WHERE fleet_id = ANY($1::uuid[])`, [fleetIds]);
+      await pool.query(`DELETE FROM fleets WHERE id = ANY($1::uuid[])`, [fleetIds]);
     }
     await pool.end();
     await redisQueue.quit();
@@ -214,6 +234,202 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     [fleetSlug, `Integration Drayage ${runId}`, `ops-${runId}@drayage.test`, '+17135550100']
   );
   fleetId = fleetRes.rows[0].id;
+
+  const fleetBRes = await pool.query<{ id: string }>(
+    `INSERT INTO fleets (slug, name, dispatcher_email, dispatcher_phone)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id`,
+    [`integ-fleet-b-${runId}`, `Integration Fleet B ${runId}`, `fleet-b-${runId}@drayage.test`, '+17135550101']
+  );
+  fleetBId = fleetBRes.rows[0].id;
+
+  const dispatcherCredential = await createFleetApiKey(pool, {
+    fleetId,
+    actorId: `dispatcher:${runId}`,
+    actorRole: 'DISPATCHER',
+  });
+
+  const identityProbe = await fetch(`${baseUrl}/__test/auth-context`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dispatcherCredential.rawKey}`,
+    },
+    body: JSON.stringify({
+      fleetId: fleetBId,
+      actorId: 'forged-actor',
+      actorRole: 'SYSTEM',
+    }),
+  });
+  assert.equal(identityProbe.status, 200);
+  const trustedIdentity = await identityProbe.json() as {
+    fleetId: string;
+    actorId: string;
+    actorRole: string;
+    permissions: string[];
+  };
+  assert.equal(trustedIdentity.fleetId, fleetId);
+  assert.equal(trustedIdentity.actorId, `dispatcher:${runId}`);
+  assert.equal(trustedIdentity.actorRole, 'DISPATCHER');
+  assert.deepEqual(trustedIdentity.permissions.sort(), [
+    'agents:execute',
+    'dashboard:read',
+    'documents:write',
+  ]);
+
+  const credentialUse = await pool.query<{ last_used_at: Date | null }>(
+    `SELECT last_used_at FROM api_keys WHERE id = $1`,
+    [dispatcherCredential.apiKeyId]
+  );
+  assert.ok(credentialUse.rows[0]?.last_used_at, 'successful authentication must record credential use');
+  const driverCredential = await createFleetApiKey(pool, {
+    fleetId,
+    actorId: `driver:${runId}`,
+    actorRole: 'DRIVER',
+  });
+
+  const unauthenticatedAgents = await fetch(`${baseUrl}/api/agents`);
+  assert.equal(unauthenticatedAgents.status, 401);
+
+  const driverAgents = await fetch(`${baseUrl}/api/agents`, {
+    headers: { Authorization: `Bearer ${driverCredential.rawKey}` },
+  });
+  assert.equal(driverAgents.status, 403);
+
+  const dispatcherAgents = await fetch(`${baseUrl}/api/agents`, {
+    headers: { Authorization: `Bearer ${dispatcherCredential.rawKey}` },
+  });
+  assert.equal(dispatcherAgents.status, 200);
+  const agentCatalog = await dispatcherAgents.json() as {
+    agents: Array<{ id: string; name: string; systemPrompt?: string; tools: Array<{ name: string }> }>;
+  };
+  assert.ok(agentCatalog.agents.length > 0);
+  assert.ok(agentCatalog.agents.every((agent) => agent.systemPrompt === undefined));
+  assert.ok(agentCatalog.agents.every((agent) =>
+    agent.tools.every((tool) => tool.name !== 'broadcast_empty_return_reroute')
+  ));
+
+  const closureProbe = `authz-disabled-${runId}`;
+  const closureCountBefore = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM terminal_return_closures
+     WHERE terminal = $1 AND carrier = 'TEST-CARRIER'`,
+    [closureProbe]
+  );
+  const disabledBroadcast = await fetch(
+    `${baseUrl}/api/agents/terminal-appointment-assistant/tools/broadcast_empty_return_reroute`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dispatcherCredential.rawKey}`,
+      },
+      body: JSON.stringify({
+        input: {
+          terminal: closureProbe,
+          carrier: 'TEST-CARRIER',
+          rerouteTerminal: 'TEST-DESTINATION',
+          rerouteInstructions: 'This action must not execute',
+        },
+      }),
+    }
+  );
+  assert.equal(disabledBroadcast.status, 409);
+  const closureCountAfter = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM terminal_return_closures
+     WHERE terminal = $1 AND carrier = 'TEST-CARRIER'`,
+    [closureProbe]
+  );
+  assert.equal(closureCountAfter.rows[0].count, closureCountBefore.rows[0].count);
+  const expiredCredential = await createFleetApiKey(pool, {
+    fleetId,
+    actorId: `expired:${runId}`,
+    actorRole: 'DISPATCHER',
+  });
+  const revokedCredential = await createFleetApiKey(pool, {
+    fleetId,
+    actorId: `revoked:${runId}`,
+    actorRole: 'DISPATCHER',
+  });
+  await pool.query(
+    `UPDATE api_keys SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`,
+    [expiredCredential.apiKeyId]
+  );
+  await pool.query(
+    `UPDATE api_keys SET revoked_at = NOW() WHERE id = $1`,
+    [revokedCredential.apiKeyId]
+  );
+
+  // No unauthenticated or cross-tenant request may create a database row,
+  // object-storage object, or ingestion job.
+  const unauthenticatedUpload = await fetch(`${baseUrl}/api/documents/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fleetId, pdfBase64: TINY_PDF_BASE64 }),
+  });
+  assert.equal(unauthenticatedUpload.status, 401);
+
+  const unauthenticatedDashboard = await fetch(`${baseUrl}/api/fleets/${fleetId}/dashboard`);
+  assert.equal(unauthenticatedDashboard.status, 401);
+
+  const driverUpload = await fetch(`${baseUrl}/api/documents/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${driverCredential.rawKey}`,
+    },
+    body: JSON.stringify({ pdfBase64: TINY_PDF_BASE64 }),
+  });
+  assert.equal(driverUpload.status, 403);
+
+  const expiredUpload = await fetch(`${baseUrl}/api/documents/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${expiredCredential.rawKey}`,
+    },
+    body: JSON.stringify({ pdfBase64: TINY_PDF_BASE64 }),
+  });
+  assert.equal(expiredUpload.status, 401);
+
+  const revokedUpload = await fetch(`${baseUrl}/api/documents/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${revokedCredential.rawKey}`,
+    },
+    body: JSON.stringify({ pdfBase64: TINY_PDF_BASE64 }),
+  });
+  assert.equal(revokedUpload.status, 401);
+
+  const spoofedFleetUpload = await fetch(`${baseUrl}/api/documents/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dispatcherCredential.rawKey}`,
+    },
+    body: JSON.stringify({ fleetId: fleetBId, pdfBase64: TINY_PDF_BASE64 }),
+  });
+  assert.equal(spoofedFleetUpload.status, 403);
+
+  const invalidPdfUpload = await fetch(`${baseUrl}/api/documents/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dispatcherCredential.rawKey}`,
+    },
+    body: JSON.stringify({ filename: 'not-a-pdf.txt', pdfBase64: Buffer.from('not a PDF').toString('base64') }),
+  });
+  assert.equal(invalidPdfUpload.status, 400);
+
+  const noSideEffectCount = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM inbound_documents
+     WHERE fleet_id = $1 AND channel = 'PDF_UPLOAD'`,
+    [fleetId]
+  );
+  assert.equal(Number(noSideEffectCount.rows[0].count), 0);
+  assert.equal(uploadedObjects.size, 0);
+  assert.equal(await ingestionQueue.getWaitingCount(), 0);
 
   const emailRes = await fetch(`${baseUrl}/webhooks/inbound-email`, {
     method: 'POST',
@@ -246,6 +462,42 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     [driverPhone, createdContainer.id]
   );
 
+  // Fleet B intentionally reuses Fleet A's driver phone. USSD must fail closed
+  // rather than selecting an arbitrary tenant's container.
+  const fleetBDriverPhone = `+1713555${Math.floor(1000 + Math.random() * 8999)}`;
+  const fleetBContainerNumber = `FLEB${Math.floor(1000000 + Math.random() * 8999999)}`;
+  const fleetBContainerRes = await pool.query<{ id: string }>(
+    `INSERT INTO containers (
+       fleet_id, container_number, terminal, carrier, qr_token,
+       assigned_driver_phone, status, lfd_at, is_empty_return, daily_rate_usd
+     ) VALUES ($1, $2, 'Barbours Cut', 'CMA CGM', $3, $4, 'PULLED', $5, TRUE, 250)
+     RETURNING id`,
+    [fleetBId, fleetBContainerNumber, `qr-fleet-b-${runId}`, driverPhone, lfdSoon]
+  );
+  const fleetBContainerId = fleetBContainerRes.rows[0].id;
+
+  const ambiguousUssd = await fetch(`${baseUrl}/webhooks/ussd`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: `ussd-ambiguous-${runId}`,
+      phoneNumber: driverPhone,
+      text: '1',
+    }),
+  });
+  assert.equal(ambiguousUssd.status, 409);
+  const ambiguousEventCount = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM gate_events
+     WHERE fleet_id IN ($1, $2) AND driver_phone = $3`,
+    [fleetId, fleetBId, driverPhone]
+  );
+  assert.equal(Number(ambiguousEventCount.rows[0].count), 0);
+
+  await pool.query(
+    `UPDATE containers SET assigned_driver_phone = $1 WHERE id = $2 AND fleet_id = $3`,
+    [fleetBDriverPhone, fleetBContainerId, fleetBId]
+  );
+
   const ussdRes = await fetch(`${baseUrl}/webhooks/ussd`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -263,6 +515,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       token: createdContainer.qr_token,
+      fleetId: fleetBId,
       eventType: 'GATE_CLOSED_OR_REJECTED',
       gpsLat: 29.7592,
       gpsLng: -95.0124,
@@ -272,8 +525,14 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     }),
   });
   assert.equal(qrRes.status, 200);
-  const qrJson = (await qrRes.json()) as { newStatus: string };
+  const qrJson = (await qrRes.json()) as { newStatus: string; eventId: string };
   assert.equal(qrJson.newStatus, 'GATE_REJECTED');
+  const qrEventOwnership = await pool.query<{ fleet_id: string; container_id: string }>(
+    `SELECT fleet_id, container_id FROM gate_events WHERE id = $1`,
+    [qrJson.eventId]
+  );
+  assert.equal(qrEventOwnership.rows[0]?.fleet_id, fleetId);
+  assert.equal(qrEventOwnership.rows[0]?.container_id, createdContainer.id);
 
   await alertsQueue.add('morning-lfd-digest', {
     kind: 'MORNING_LFD_DIGEST',
@@ -282,6 +541,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
 
   await alertsQueue.add('empty-return-reroute', {
     kind: 'EMPTY_RETURN_REROUTE',
+    fleetId,
     terminal: 'Barbours Cut',
     carrier: 'CMA CGM',
     rerouteTerminal: 'Bayport Empty Yard',
@@ -300,11 +560,68 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   assert.ok(sentEmails.some((e) => e.to === `ops-${runId}@drayage.test`));
   assert.ok(sentSms.some((s) => s.to === driverPhone && s.body.includes('REROUTE ALERT')));
 
+  const fleetBAfterReroute = await pool.query<{
+    reroute_terminal: string | null;
+    reroute_instructions: string | null;
+  }>(
+    `SELECT reroute_terminal, reroute_instructions
+     FROM containers
+     WHERE id = $1 AND fleet_id = $2`,
+    [fleetBContainerId, fleetBId]
+  );
+  assert.equal(fleetBAfterReroute.rows[0]?.reroute_terminal, null);
+  assert.equal(fleetBAfterReroute.rows[0]?.reroute_instructions, null);
+
+  const fleetBRerouteDeliveries = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM alert_deliveries
+     WHERE fleet_id = $1 AND alert_type = 'EMPTY_RETURN_REROUTE'`,
+    [fleetBId]
+  );
+  assert.equal(Number(fleetBRerouteDeliveries.rows[0].count), 0);
+
+  const fleetARerouteDeliveries = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM alert_deliveries
+     WHERE fleet_id = $1 AND alert_type = 'EMPTY_RETURN_REROUTE'`,
+    [fleetId]
+  );
+  assert.ok(Number(fleetARerouteDeliveries.rows[0].count) >= 1);
+
+  const fleetBInvoiceRes = await pool.query<{ id: string }>(
+    `INSERT INTO carrier_invoices (
+       fleet_id, container_id, invoice_number, billing_party, charge_type,
+       billed_amount_usd, invoice_issued_at, last_charge_incurred_at
+     ) VALUES ($1, $2, $3, 'CMA CGM America LLC', 'DETENTION_PER_DIEM', 250, NOW(), NOW())
+     RETURNING id`,
+    [fleetBId, fleetBContainerId, `INV-FLEET-B-${runId}`]
+  );
+  const objectsBeforeCrossFleetDispute = uploadedObjects.size;
+  const packetService = new OsraDisputePacketService(pool, storage);
+  await assert.rejects(
+    packetService.generatePacketForInvoice(fleetBInvoiceRes.rows[0].id, fleetId),
+    /not found/i
+  );
+  assert.equal(
+    uploadedObjects.size,
+    objectsBeforeCrossFleetDispute,
+    'cross-fleet dispute attempts must not write packet files'
+  );
+  const fleetBPacketCount = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM dispute_packets
+     WHERE fleet_id = $1 AND invoice_id = $2`,
+    [fleetBId, fleetBInvoiceRes.rows[0].id]
+  );
+  assert.equal(Number(fleetBPacketCount.rows[0].count), 0);
+
   const invUploadRes = await fetch(`${baseUrl}/api/documents/upload`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dispatcherCredential.rawKey}`,
+    },
     body: JSON.stringify({
-      fleetId,
       filename: `CARRIER_INVOICE_OSRA_${runId}.pdf`,
       pdfBase64: TINY_PDF_BASE64,
     }),
@@ -332,8 +649,15 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   assert.ok(Array.isArray(packetRow.grounds) && packetRow.grounds.length >= 2);
   assert.ok(uploadedObjects.size >= 2);
 
-  const dashRes = await fetch(`${baseUrl}/api/fleets/${fleetId}/dashboard`);
+  const dashRes = await fetch(`${baseUrl}/api/fleets/${fleetId}/dashboard`, {
+    headers: { Authorization: `Bearer ${dispatcherCredential.rawKey}` },
+  });
   assert.equal(dashRes.status, 200);
+
+  const crossFleetDashboard = await fetch(`${baseUrl}/api/fleets/${fleetBId}/dashboard`, {
+    headers: { Authorization: `Bearer ${dispatcherCredential.rawKey}` },
+  });
+  assert.equal(crossFleetDashboard.status, 404);
   const dashJson = (await dashRes.json()) as {
     summary: {
       activeContainers: number;

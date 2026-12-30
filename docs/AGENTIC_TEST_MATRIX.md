@@ -9,7 +9,7 @@ This matrix distinguishes tests that execute today from controls that are only r
 | Layer | Current executable surface | Verification | Status |
 |---|---|---|---|
 | 1. Loops | Bounded extraction/repair primitive | Success, retry cap, invalid limits, extraction exceptions, repair exceptions | Unit-tested |
-| 2. Memory | Fleet-keyed profile and trace/evidence persistence schema | Migration application, repeat-application/idempotence, required table and key checks | Schema smoke-tested; runtime memory read/write and retention not implemented |
+| 2. Memory | Fleet-keyed profile and trace/evidence persistence schema | Migration application/repeatability, required objects, composite fleet-aware foreign keys, cross-fleet reference rejection and checksum-ledger verification | Schema and migration runner tested; runtime memory read/write and retention not implemented |
 | 3. Graphs | Deterministic candidate gate | Supported document-type allowlist, source-text matching for container/BOL/LFD, required LFD for arrival notices, valid calendar dates, container check digit, confidence range, conflicting BOL values and review routing | Unit-tested at primitive level; not wired into ingestion/alerts |
 | 4. Tool contracts and grounding | Evidence pointer validation | Email line, PDF page/bounds, verifier identity for API/override evidence | Unit-tested at primitive level; source authenticity/terminal adapter not implemented |
 | 5. Harness | Idempotency and job budget helpers | Collision-safe key construction, budget boundary, abort signal | Unit-tested; provider cancellation and outbox integration not implemented |
@@ -29,8 +29,10 @@ The Postgres/Redis integration workflow:
 1. Creates a clean PostgreSQL 16 database and Redis 7 service.
 2. Applies db/schema.sql.
 3. Applies db/migrations/001_agentic_runtime.sql twice to verify repeatability.
-4. Checks the six runtime persistence tables and tenant-scoped trace idempotency index.
-5. Runs the agentic unit tests and existing application integration suite.
+4. Checks runtime persistence tables, tenant-scoped idempotency and fleet-aware composite constraints.
+5. Attempts cross-fleet trace, evidence, review and cost-event references and requires foreign-key rejection.
+6. Runs the checksum-tracked migration runner twice and verifies the schema_migrations ledger.
+7. Runs the agentic unit tests and existing application integration suite.
 
 ## Release-blocking gaps
 

@@ -97,12 +97,18 @@ export class DockGuardDashboardService {
     }
 
     const containersSql = `
-      WITH latest_events AS (
+      WITH tenant_containers AS (
+        SELECT id
+        FROM containers
+        WHERE fleet_id = $1
+      ),
+      latest_events AS (
         SELECT DISTINCT ON (ge.container_id)
           ge.container_id,
           ge.event_type AS last_event_type,
           ge.recorded_at AS last_event_at
         FROM gate_events ge
+        INNER JOIN tenant_containers tc ON tc.id = ge.container_id
         ORDER BY ge.container_id, ge.recorded_at DESC
       ),
       rejection_counts AS (
@@ -110,6 +116,7 @@ export class DockGuardDashboardService {
           ge.container_id,
           COUNT(*)::int AS rejection_count
         FROM gate_events ge
+        INNER JOIN tenant_containers tc ON tc.id = ge.container_id
         WHERE ge.event_type = 'GATE_CLOSED_OR_REJECTED'
         GROUP BY ge.container_id
       )
@@ -154,8 +161,13 @@ export class DockGuardDashboardService {
         dp.packet_pdf_url,
         dp.generated_at
       FROM dispute_packets dp
-      JOIN carrier_invoices ci ON ci.id = dp.invoice_id
-      JOIN containers c ON c.id = dp.container_id
+      JOIN carrier_invoices ci
+        ON ci.id = dp.invoice_id
+       AND ci.fleet_id = dp.fleet_id
+      JOIN containers c
+        ON c.id = dp.container_id
+       AND c.fleet_id = dp.fleet_id
+       AND c.id = ci.container_id
       WHERE dp.fleet_id = $1
       ORDER BY dp.created_at DESC
       LIMIT 50

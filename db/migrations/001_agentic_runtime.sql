@@ -5,7 +5,7 @@
 CREATE TABLE IF NOT EXISTS agent_run_traces (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   fleet_id UUID NOT NULL REFERENCES fleets(id) ON DELETE CASCADE,
-  document_id UUID REFERENCES inbound_documents(id) ON DELETE SET NULL,
+  document_id UUID,
   idempotency_key TEXT NOT NULL,
   graph_version TEXT NOT NULL,
   prompt_version TEXT NOT NULL,
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS agent_run_traces (
 CREATE TABLE IF NOT EXISTS extraction_field_evidence (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   fleet_id UUID NOT NULL REFERENCES fleets(id) ON DELETE CASCADE,
-  document_id UUID NOT NULL REFERENCES inbound_documents(id) ON DELETE CASCADE,
+  document_id UUID NOT NULL,
   field_name TEXT NOT NULL,
   field_value TEXT NOT NULL,
   source_type TEXT NOT NULL CHECK (source_type IN ('pdf_bbox','email_header','terminal_api','dispatcher_override')),
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS carrier_terminal_profiles (
 CREATE TABLE IF NOT EXISTS dispatcher_reviews (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   fleet_id UUID NOT NULL REFERENCES fleets(id) ON DELETE CASCADE,
-  document_id UUID NOT NULL REFERENCES inbound_documents(id) ON DELETE CASCADE,
+  document_id UUID NOT NULL,
   status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','APPROVED','CORRECTED','REJECTED','ESCALATED')),
   exception_reasons JSONB NOT NULL DEFAULT '[]',
   proposed_values JSONB NOT NULL DEFAULT '{}',
@@ -80,13 +80,85 @@ CREATE TABLE IF NOT EXISTS agent_eval_cases (
 CREATE TABLE IF NOT EXISTS tenant_cost_events (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   fleet_id UUID NOT NULL REFERENCES fleets(id) ON DELETE CASCADE,
-  run_id UUID REFERENCES agent_run_traces(id) ON DELETE SET NULL,
+  run_id UUID,
   component TEXT NOT NULL CHECK (component IN ('ocr','llm','sms','email','storage')),
   amount_usd NUMERIC(12,6) NOT NULL CHECK (amount_usd >= 0),
   units NUMERIC(14,4) NOT NULL DEFAULT 0 CHECK (units >= 0),
   metadata JSONB NOT NULL DEFAULT '{}',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Fleet-aware references prevent evidence and cost rows from attaching
+-- to records owned by another fleet. The parent composite keys also support
+-- the application-level ownership invariant before RLS is enabled.
+DO $mig$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'inbound_documents'::regclass
+      AND conname = 'inbound_documents_fleet_id_id_unique'
+  ) THEN
+    ALTER TABLE inbound_documents
+      ADD CONSTRAINT inbound_documents_fleet_id_id_unique UNIQUE (fleet_id, id);
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'agent_run_traces'::regclass
+      AND conname = 'agent_run_traces_fleet_id_id_unique'
+  ) THEN
+    ALTER TABLE agent_run_traces
+      ADD CONSTRAINT agent_run_traces_fleet_id_id_unique UNIQUE (fleet_id, id);
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'agent_run_traces'::regclass
+      AND conname = 'agent_run_traces_document_fleet_fk'
+  ) THEN
+    ALTER TABLE agent_run_traces
+      ADD CONSTRAINT agent_run_traces_document_fleet_fk
+      FOREIGN KEY (fleet_id, document_id)
+      REFERENCES inbound_documents (fleet_id, id)
+      ON DELETE SET NULL (document_id);
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'extraction_field_evidence'::regclass
+      AND conname = 'extraction_field_evidence_document_fleet_fk'
+  ) THEN
+    ALTER TABLE extraction_field_evidence
+      ADD CONSTRAINT extraction_field_evidence_document_fleet_fk
+      FOREIGN KEY (fleet_id, document_id)
+      REFERENCES inbound_documents (fleet_id, id)
+      ON DELETE CASCADE;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'dispatcher_reviews'::regclass
+      AND conname = 'dispatcher_reviews_document_fleet_fk'
+  ) THEN
+    ALTER TABLE dispatcher_reviews
+      ADD CONSTRAINT dispatcher_reviews_document_fleet_fk
+      FOREIGN KEY (fleet_id, document_id)
+      REFERENCES inbound_documents (fleet_id, id)
+      ON DELETE CASCADE;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'tenant_cost_events'::regclass
+      AND conname = 'tenant_cost_events_run_fleet_fk'
+  ) THEN
+    ALTER TABLE tenant_cost_events
+      ADD CONSTRAINT tenant_cost_events_run_fleet_fk
+      FOREIGN KEY (fleet_id, run_id)
+      REFERENCES agent_run_traces (fleet_id, id)
+      ON DELETE SET NULL (run_id);
+  END IF;
+END $mig$;
 
 CREATE INDEX IF NOT EXISTS idx_agent_traces_fleet_created ON agent_run_traces(fleet_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_field_evidence_document ON extraction_field_evidence(fleet_id, document_id, field_name);

@@ -2,15 +2,16 @@ name: DockGuard CI — Typecheck, Unit Tests & Build
 
 on:
   push:
-    branches: ["main", "develop"]
+    branches: ["main", "develop", "security/**"]
     paths:
       - "package.json"
       - "package-lock.json"
       - "tsconfig.json"
       - "src/**/*.ts"
+      - "scripts/**/*.ts"
       - ".github/workflows/ci-build-and-typecheck.yml"
   pull_request:
-    branches: ["main", "develop"]
+    branches: ["main", "develop", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2"]
   workflow_dispatch:
 
 permissions:
@@ -41,5 +42,7 @@ jobs:
         run: npm run test:agentic
       - name: Typecheck TypeScript sources
         run: npx tsc --noEmit -p tsconfig.json
+      - name: Typecheck migration runner
+        run: npx tsc --noEmit --target ES2022 --module CommonJS --moduleResolution Node --strict --esModuleInterop --skipLibCheck scripts/migrate.ts
       - name: Build production bundle
         run: npm run build

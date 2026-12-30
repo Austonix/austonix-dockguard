@@ -8,9 +8,12 @@ import {
 import {
   AuthenticatedAgentRequest,
   createAgentAuthMiddleware,
+  requirePermission,
 } from '../middleware/auth';
 import { AlertJobData } from '../workers/alerts.worker';
 import { GenerateDisputePacketJob } from '../workers/disputePacket.worker';
+
+const DISABLED_TOOL_NAMES = new Set(['broadcast_empty_return_reroute']);
 
 export function createAgentsRouter(
   pool: Pool,
@@ -25,16 +28,15 @@ export function createAgentsRouter(
   });
   const agentAuth = createAgentAuthMiddleware(pool);
 
-  // List available DockGuard agents and their JSON tool schemas
-  router.get('/api/agents', (_req: Request, res: Response) => {
+  // Agent metadata and tool manifests are private platform configuration.
+  router.get('/api/agents', agentAuth, requirePermission('agents:execute'), (_req: Request, res: Response) => {
     const agents = Object.values(registry).map((agent) => ({
       id: agent.id,
       name: agent.name,
-      systemPrompt: agent.systemPrompt,
-      tools: Object.values(agent.tools).map((t) => ({
-        name: t.name,
-        description: t.description,
-        parametersSchema: t.parametersSchema,
+      tools: Object.values(agent.tools).filter((tool) => !DISABLED_TOOL_NAMES.has(tool.name)).map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        parametersSchema: tool.parametersSchema,
       })),
     }));
 
@@ -45,10 +47,17 @@ export function createAgentsRouter(
   router.post(
     '/api/agents/:agentId/tools/:toolName',
     agentAuth,
+    requirePermission('agents:execute'),
     async (req: AuthenticatedAgentRequest, res: Response) => {
       try {
         const agentId = String(req.params.agentId ?? '') as DockGuardAgentId;
         const toolName = String(req.params.toolName ?? '');
+        if (DISABLED_TOOL_NAMES.has(toolName)) {
+          res.status(409).json({
+            error: 'This global reroute action is disabled until fleet-scoped fan-out and authorization are implemented.',
+          });
+          return;
+        }
         const agent = registry[agentId];
 
         if (!agent) {
