@@ -13,7 +13,7 @@ on:
       - "src/**/*.ts"
       - ".github/workflows/full-integration-suite.yml"
   pull_request:
-    branches: ["main", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2"]
+    branches: ["main", "feat/agentic-nine-layer-runtime", "security/slice-a-authenticated-fleet-context-v2", "security/slice-b-tenant-owned-events-disputes"]
   workflow_dispatch:
     inputs:
       port_timezone:
@@ -276,8 +276,8 @@ jobs:
             ) THEN
               RAISE EXCEPTION 'Migration rerun re-granted intentionally removed API-key scopes';
             END IF;
-            IF (SELECT COUNT(*) FROM schema_migrations) <> 3 THEN
-              RAISE EXCEPTION 'Expected exactly three versioned migration ledger entries';
+            IF (SELECT COUNT(*) FROM schema_migrations) <> 4 THEN
+              RAISE EXCEPTION 'Expected exactly four versioned migration ledger entries';
             END IF;
             IF NOT EXISTS (
               SELECT 1 FROM schema_migrations
@@ -294,8 +294,39 @@ jobs:
               WHERE version = '003'
                 AND file_name = '003_tenant_owned_events_disputes.sql'
                 AND length(checksum_sha256) = 64
+            ) OR NOT EXISTS (
+              SELECT 1 FROM schema_migrations
+              WHERE version = '004'
+                AND file_name = '004_webhook_credentials_and_qr_lifecycle.sql'
+                AND length(checksum_sha256) = 64
             ) THEN
               RAISE EXCEPTION 'Versioned migration ledger entries are missing or invalid';
+            END IF;
+            IF to_regclass('public.fleet_webhook_credentials') IS NULL
+               OR to_regclass('public.webhook_request_nonces') IS NULL THEN
+              RAISE EXCEPTION 'Per-fleet webhook credential or replay table is missing';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'containers'
+                AND column_name = 'qr_token_expires_at'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'containers'
+                AND column_name = 'qr_token_revoked_at'
+            ) OR NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'containers'
+                AND column_name = 'qr_token_last_used_at'
+            ) THEN
+              RAISE EXCEPTION 'QR pass lifecycle columns are missing';
+            END IF;
+            IF POSITION('gate-passes:manage' IN pg_get_constraintdef(
+              (SELECT oid FROM pg_constraint
+               WHERE conrelid = 'api_keys'::regclass
+                 AND conname = 'api_keys_scopes_allowlist')
+            )) = 0 THEN
+              RAISE EXCEPTION 'QR management scope is missing from the API-key allowlist';
             END IF;
           END $verify$;
           DELETE FROM api_keys WHERE key_hash = 'migration-auth-context-fixture-key-hash';
