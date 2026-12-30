@@ -29,7 +29,9 @@ npm run db:webhook-credential -- --fleet <slug> --purpose INBOUND_EMAIL --label 
 # Revoke when rotating or retiring a webhook token.
 npm run db:webhook-revoke -- --credential-id <uuid>
 npm run test:integration   # requires live Postgres + Redis
-npm run dev
+npm run test:architecture # verify process responsibilities
+npm run dev               # terminal 1: HTTP API only
+npm run dev:worker        # terminal 2: queue workers + LFD scheduler
 ```
 
 ## Production adapters & auth
@@ -60,6 +62,17 @@ USSD, QR and inbound-email routes require a per-fleet credential whose purpose i
 | POST | `/api/agents/:agentId/tools/:toolName` | Execute a tenant-scoped agent tool (agents:execute scope) |
 | GET | `/health` | Liveness / readiness |
 
+The API and worker are separate processes. The API creates queue producers and serves HTTP; it does not consume jobs or register repeatable schedules. The worker process owns all BullMQ consumers and the morning LFD scheduler. Run one API service and at least one worker service from the same build. Scaling the API does not create additional consumers or duplicate schedulers. The `/health` endpoint reports API database/Redis connectivity; it does not claim to prove worker liveness.
+
+For production process commands:
+
+```bash
+npm start
+npm run start:worker
+```
+
+Run the worker as a distinct process/service with the same database and Redis configuration. Do not start the worker command inside the API container entrypoint.
+
 ## Pilot Commercial Model
 
 - **60-day paid pilot**: $1,500 flat (up to 50 trucks, unlimited moves)
@@ -70,12 +83,24 @@ USSD, QR and inbound-email routes require a per-fleet credential whose purpose i
 ## Architecture
 
 ```
-Express API ──► PostgreSQL (containers, gate_events, invoices, disputes, api_keys)
-     │
-     └──► BullMQ / Redis
-              ├── dockguard-doc-ingestion
-              ├── dockguard-alerts (cron 0 6 * * * America/Chicago)
-              └── dockguard-osra-disputes
+HTTP API process (npm start)
+  ├── Express routes + API-key / webhook authentication
+  ├── PostgreSQL connection pool
+  ├── BullMQ queue producers
+  └── HTTP health endpoint
+          │
+          ▼
+      Redis queues
+          │
+          ▼
+Worker process (npm run start:worker)
+  ├── Document ingestion worker
+  ├── Alerts worker + 6:00 AM LFD scheduler
+  └── OSRA dispute packet worker
+          │
+          ├── PostgreSQL
+          ├── Object storage
+          └── Notification providers
 ```
 
 ## License
