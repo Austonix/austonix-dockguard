@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Router, Request, Response } from 'express';
+import { Router, Response } from 'express';
 import { Pool } from 'pg';
 import {
   AuthenticatedAgentRequest,
