@@ -646,6 +646,28 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   });
   assert.equal(replayedQr.status, 409);
 
+  await pool.query(
+    `UPDATE containers
+     SET qr_token_expires_at = NOW() - INTERVAL '1 minute'
+     WHERE id = $1 AND fleet_id = $2`,
+    [createdContainer.id, fleetId]
+  );
+  const expiredPassUse = await fetch(`${baseUrl}/api/gate-events/qr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(qrWebhook.rawToken) },
+    body: JSON.stringify({ ...qrPayload, idempotencyKey: `qr-expired-${runId}` }),
+  });
+  assert.equal(expiredPassUse.status, 404);
+
+  const crossFleetRotate = await fetch(
+    `${baseUrl}/api/fleets/${fleetBId}/containers/${createdContainer.id}/qr-pass/rotate`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${dispatcherCredential.rawKey}` },
+    }
+  );
+  assert.equal(crossFleetRotate.status, 404);
+
   const rotatePass = await fetch(
     `${baseUrl}/api/fleets/${fleetId}/containers/${createdContainer.id}/qr-pass/rotate`,
     {
