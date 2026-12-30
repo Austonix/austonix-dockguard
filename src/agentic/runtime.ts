@@ -116,9 +116,19 @@ function sourceSupportsValue(value: unknown, rawText: string): boolean {
   const expected = normalizeIdentifier(value);
   if (!expected) return false;
 
-  // Match a complete source token, not a substring of a longer identifier.
-  const sourceTokens = rawText.match(/[a-z0-9]+(?:[-_/][a-z0-9]+)*/gi) ?? [];
-  return sourceTokens.some((token) => normalizeIdentifier(token) === expected);
+  // OCR and email formatting can split one identifier across adjacent tokens.
+  // Join at most four tokens and require an exact normalized match; this avoids
+  // authorizing a value merely because it is a substring of a longer identifier.
+  const sourceTokens = rawText.match(/[a-z0-9]+/gi) ?? [];
+  for (let start = 0; start < sourceTokens.length; start += 1) {
+    let joined = '';
+    for (let end = start; end < Math.min(sourceTokens.length, start + 4); end += 1) {
+      joined += normalizeIdentifier(sourceTokens[end]);
+      if (joined === expected) return true;
+      if (joined.length >= expected.length) break;
+    }
+  }
+  return false;
 }
 
 function hasGrounding(field: GroundedField<unknown> | null | undefined): boolean {
