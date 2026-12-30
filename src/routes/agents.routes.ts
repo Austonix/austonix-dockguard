@@ -13,6 +13,8 @@ import {
 import { AlertJobData } from '../workers/alerts.worker';
 import { GenerateDisputePacketJob } from '../workers/disputePacket.worker';
 
+const DISABLED_TOOL_NAMES = new Set(['broadcast_empty_return_reroute']);
+
 export function createAgentsRouter(
   pool: Pool,
   alertsQueue: Queue<AlertJobData>,
@@ -31,7 +33,7 @@ export function createAgentsRouter(
     const agents = Object.values(registry).map((agent) => ({
       id: agent.id,
       name: agent.name,
-      tools: Object.values(agent.tools).map((tool) => ({
+      tools: Object.values(agent.tools).filter((tool) => !DISABLED_TOOL_NAMES.has(tool.name)).map((tool) => ({
         name: tool.name,
         description: tool.description,
         parametersSchema: tool.parametersSchema,
@@ -50,6 +52,12 @@ export function createAgentsRouter(
       try {
         const agentId = String(req.params.agentId ?? '') as DockGuardAgentId;
         const toolName = String(req.params.toolName ?? '');
+        if (DISABLED_TOOL_NAMES.has(toolName)) {
+          res.status(409).json({
+            error: 'This global reroute action is disabled until fleet-scoped fan-out and authorization are implemented.',
+          });
+          return;
+        }
         const agent = registry[agentId];
 
         if (!agent) {
