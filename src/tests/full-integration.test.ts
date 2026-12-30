@@ -456,19 +456,79 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   assert.equal(uploadedObjects.size, 0);
   assert.equal(await ingestionQueue.getWaitingCount(), 0);
 
-  const emailRes = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+  const emailPayload = {
+    messageId: `msg-do-${runId}`,
+    toAddress: `dispatch@${fleetSlug}.dockguard.ai`,
+    fromEmail: 'broker@shipper.test',
+    subject: `DO_CAPTURE ${containerNumber}`,
+    pdfBase64: TINY_PDF_BASE64,
+    filename: 'do.pdf',
+  };
+
+  const unauthenticatedEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(emailPayload),
+  });
+  assert.equal(unauthenticatedEmail.status, 401);
+
+  const expiredEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(expiredWebhook.rawToken) },
+    body: JSON.stringify(emailPayload),
+  });
+  assert.equal(expiredEmail.status, 401);
+
+  const staleEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...webhookHeaders(inboundWebhook.rawToken, crypto.randomBytes(18).toString('base64url'), Math.floor(Date.now() / 1000) - 600),
+    },
+    body: JSON.stringify(emailPayload),
+  });
+  assert.equal(staleEmail.status, 401);
+
+  const wrongPurposeEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(ussdWebhook.rawToken) },
+    body: JSON.stringify(emailPayload),
+  });
+  assert.equal(wrongPurposeEmail.status, 401);
+
+  const crossFleetRecipientEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(inboundWebhook.rawToken) },
     body: JSON.stringify({
-      messageId: `msg-do-${runId}`,
-      toAddress: `dispatch@${fleetSlug}.dockguard.ai`,
-      fromEmail: 'broker@shipper.test',
-      subject: `DO_CAPTURE ${containerNumber}`,
-      pdfBase64: TINY_PDF_BASE64,
-      filename: 'do.pdf',
+      ...emailPayload,
+      toAddress: `dispatch@integ-fleet-b-${runId}.dockguard.ai`,
     }),
   });
+  assert.equal(crossFleetRecipientEmail.status, 403);
+  assert.equal(uploadedObjects.size, 0);
+
+  const inboundHeaders = webhookHeaders(inboundWebhook.rawToken);
+  const emailRes = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...inboundHeaders },
+    body: JSON.stringify(emailPayload),
+  });
   assert.equal(emailRes.status, 202);
+
+  const replayedEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...inboundHeaders },
+    body: JSON.stringify(emailPayload),
+  });
+  assert.equal(replayedEmail.status, 409);
+
+  const redeliveredEmail = await fetch(`${baseUrl}/webhooks/inbound-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(inboundWebhook.rawToken) },
+    body: JSON.stringify(emailPayload),
+  });
+  assert.equal(redeliveredEmail.status, 200);
+  assert.equal((await redeliveredEmail.json() as { deduplicated: boolean }).deduplicated, true);
 
   const createdContainer = await waitFor(async () => {
     const r = await pool.query<{ id: string; qr_token: string; terminal: string }>(
@@ -501,22 +561,29 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   );
   const fleetBContainerId = fleetBContainerRes.rows[0].id;
 
-  const ambiguousUssd = await fetch(`${baseUrl}/webhooks/ussd`, {
+  // The Fleet A webhook credential scopes driver lookup to Fleet A even
+  // when the same phone is assigned in Fleet B.
+  const fleetScopedUssd = await fetch(`${baseUrl}/webhooks/ussd`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(ussdWebhook.rawToken) },
     body: JSON.stringify({
-      sessionId: `ussd-ambiguous-${runId}`,
+      sessionId: `ussd-scoped-${runId}`,
       phoneNumber: driverPhone,
       text: '1',
     }),
   });
-  assert.equal(ambiguousUssd.status, 409);
-  const ambiguousEventCount = await pool.query<{ count: string }>(
-    `SELECT COUNT(*)::text AS count FROM gate_events
-     WHERE fleet_id IN ($1, $2) AND driver_phone = $3`,
-    [fleetId, fleetBId, driverPhone]
+  assert.equal(fleetScopedUssd.status, 200);
+  assert.match(await fleetScopedUssd.text(), /^END Logged: Gate Arrival/);
+  const fleetScopedEventCounts = await pool.query<{ fleet_a_count: string; fleet_b_count: string }>(
+    `SELECT
+       COUNT(*) FILTER (WHERE fleet_id = $1)::text AS fleet_a_count,
+       COUNT(*) FILTER (WHERE fleet_id = $2)::text AS fleet_b_count
+     FROM gate_events
+     WHERE driver_phone = $3 AND idempotency_key LIKE $4`,
+    [fleetId, fleetBId, driverPhone, `ussd:${fleetId}:%`]
   );
-  assert.equal(Number(ambiguousEventCount.rows[0].count), 0);
+  assert.equal(Number(fleetScopedEventCounts.rows[0].fleet_a_count), 1);
+  assert.equal(Number(fleetScopedEventCounts.rows[0].fleet_b_count), 0);
 
   await pool.query(
     `UPDATE containers SET assigned_driver_phone = $1 WHERE id = $2 AND fleet_id = $3`,
@@ -525,7 +592,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
 
   const ussdRes = await fetch(`${baseUrl}/webhooks/ussd`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(ussdWebhook.rawToken) },
     body: JSON.stringify({
       sessionId: `ussd-sess-${runId}`,
       phoneNumber: driverPhone,
@@ -535,19 +602,32 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   assert.equal(ussdRes.status, 200);
   assert.match(await ussdRes.text(), /^END Logged: Gate Arrival/);
 
+  const crossFleetQr = await fetch(`${baseUrl}/api/gate-events/qr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(qrWebhook.rawToken) },
+    body: JSON.stringify({
+      token: `qr-fleet-b-${runId}`,
+      eventType: 'GATE_CLOSED_OR_REJECTED',
+      idempotencyKey: `qr-cross-fleet-${runId}`,
+    }),
+  });
+  assert.equal(crossFleetQr.status, 404);
+
+  const qrHeaders = webhookHeaders(qrWebhook.rawToken);
+  const qrPayload = {
+    token: createdContainer.qr_token,
+    fleetId: fleetBId,
+    eventType: 'GATE_CLOSED_OR_REJECTED',
+    gpsLat: 29.7592,
+    gpsLng: -95.0124,
+    photoUrl: 'https://mock-storage.dockguard.local/gate-closed.jpg',
+    notes: 'Barbours Cut empty return lane closed',
+    idempotencyKey: `qr-reject-${runId}`,
+  };
   const qrRes = await fetch(`${baseUrl}/api/gate-events/qr`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      token: createdContainer.qr_token,
-      fleetId: fleetBId,
-      eventType: 'GATE_CLOSED_OR_REJECTED',
-      gpsLat: 29.7592,
-      gpsLng: -95.0124,
-      photoUrl: 'https://mock-storage.dockguard.local/gate-closed.jpg',
-      notes: 'Barbours Cut empty return lane closed',
-      idempotencyKey: `qr-reject-${runId}`,
-    }),
+    headers: { 'Content-Type': 'application/json', ...qrHeaders },
+    body: JSON.stringify(qrPayload),
   });
   assert.equal(qrRes.status, 200);
   const qrJson = (await qrRes.json()) as { newStatus: string; eventId: string };
@@ -558,6 +638,63 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   );
   assert.equal(qrEventOwnership.rows[0]?.fleet_id, fleetId);
   assert.equal(qrEventOwnership.rows[0]?.container_id, createdContainer.id);
+
+  const replayedQr = await fetch(`${baseUrl}/api/gate-events/qr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...qrHeaders },
+    body: JSON.stringify(qrPayload),
+  });
+  assert.equal(replayedQr.status, 409);
+
+  const rotatePass = await fetch(
+    `${baseUrl}/api/fleets/${fleetId}/containers/${createdContainer.id}/qr-pass/rotate`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${dispatcherCredential.rawKey}` },
+    }
+  );
+  assert.equal(rotatePass.status, 200);
+  const rotatedPass = await rotatePass.json() as { qrToken: string; expiresAt: string };
+  assert.notEqual(rotatedPass.qrToken, createdContainer.qr_token);
+  assert.ok(new Date(rotatedPass.expiresAt).getTime() > Date.now());
+
+  const oldPassAfterRotate = await fetch(`${baseUrl}/api/gate-events/qr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(qrWebhook.rawToken) },
+    body: JSON.stringify({ ...qrPayload, idempotencyKey: `qr-old-after-rotate-${runId}` }),
+  });
+  assert.equal(oldPassAfterRotate.status, 404);
+
+  const newPassEvent = await fetch(`${baseUrl}/api/gate-events/qr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(qrWebhook.rawToken) },
+    body: JSON.stringify({
+      ...qrPayload,
+      token: rotatedPass.qrToken,
+      idempotencyKey: `qr-new-after-rotate-${runId}`,
+    }),
+  });
+  assert.equal(newPassEvent.status, 200);
+
+  const revokePass = await fetch(
+    `${baseUrl}/api/fleets/${fleetId}/containers/${createdContainer.id}/qr-pass/revoke`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${dispatcherCredential.rawKey}` },
+    }
+  );
+  assert.equal(revokePass.status, 200);
+
+  const revokedPassUse = await fetch(`${baseUrl}/api/gate-events/qr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...webhookHeaders(qrWebhook.rawToken) },
+    body: JSON.stringify({
+      ...qrPayload,
+      token: rotatedPass.qrToken,
+      idempotencyKey: `qr-revoked-${runId}`,
+    }),
+  });
+  assert.equal(revokedPassUse.status, 404);
 
   await alertsQueue.add('morning-lfd-digest', {
     kind: 'MORNING_LFD_DIGEST',
