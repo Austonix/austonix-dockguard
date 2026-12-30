@@ -79,6 +79,50 @@ test('container grounding, check digit, confidence and document type fail closed
   }
 });
 
+test('grounded values must be present in the cited source evidence', () => {
+  const wrongContainerSource = validCandidate();
+  wrongContainerSource.containerNumber!.evidence.rawText = 'Container CMAU1234567';
+  assert.equal(evaluateLoadCandidate(wrongContainerSource).action, 'HUMAN_REVIEW');
+
+  const wrongLfdSource = validCandidate();
+  wrongLfdSource.lastFreeDay!.evidence.rawText = 'Last free day 01/01/2027';
+  assert.equal(evaluateLoadCandidate(wrongLfdSource).action, 'HUMAN_REVIEW');
+
+  const wrongBolSource = validCandidate();
+  wrongBolSource.bolNumber = {
+    value: 'BOL-1234',
+    evidence: emailEvidence('BOL-9999'),
+  };
+  assert.equal(evaluateLoadCandidate(wrongBolSource).action, 'HUMAN_REVIEW');
+
+  const normalizedContainer = validCandidate();
+  normalizedContainer.containerNumber!.evidence.rawText = 'Container CSQU 305438-3';
+  assert.equal(evaluateLoadCandidate(normalizedContainer).action, 'AUTO_COMMIT');
+});
+
+test('document type is restricted to the application's supported extraction types', () => {
+  for (const docType of ['DELIVERY_ORDER', 'BILL_OF_LADING', 'ARRIVAL_NOTICE', 'CARRIER_INVOICE']) {
+    const candidate = validCandidate();
+    candidate.docType = docType;
+    assert.equal(evaluateLoadCandidate(candidate).action, 'AUTO_COMMIT', docType);
+  }
+
+  const unsupported = validCandidate();
+  unsupported.docType = 'ARRIVAL_NOTIC';
+  assert.equal(evaluateLoadCandidate(unsupported).action, 'HUMAN_REVIEW');
+});
+
+test('LFD is mandatory for arrival notices but not unrelated supported document types', () => {
+  const arrival = validCandidate();
+  delete arrival.lastFreeDay;
+  assert.equal(evaluateLoadCandidate(arrival).action, 'HUMAN_REVIEW');
+
+  const deliveryOrder = validCandidate();
+  deliveryOrder.docType = 'DELIVERY_ORDER';
+  delete deliveryOrder.lastFreeDay;
+  assert.equal(evaluateLoadCandidate(deliveryOrder).action, 'AUTO_COMMIT');
+});
+
 test('PDF evidence requires a positive page and finite normalized in-bounds bounding box', () => {
   const candidate = validCandidate();
   candidate.containerNumber!.evidence = { sourceType: 'pdf_bbox', sourceId: 'pdf-page-1', rawText: 'CSQU3054383',
