@@ -515,6 +515,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       token: createdContainer.qr_token,
+      fleetId: fleetBId,
       eventType: 'GATE_CLOSED_OR_REJECTED',
       gpsLat: 29.7592,
       gpsLng: -95.0124,
@@ -558,6 +559,61 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
 
   assert.ok(sentEmails.some((e) => e.to === `ops-${runId}@drayage.test`));
   assert.ok(sentSms.some((s) => s.to === driverPhone && s.body.includes('REROUTE ALERT')));
+
+  const fleetBAfterReroute = await pool.query<{
+    reroute_terminal: string | null;
+    reroute_instructions: string | null;
+  }>(
+    `SELECT reroute_terminal, reroute_instructions
+     FROM containers
+     WHERE id = $1 AND fleet_id = $2`,
+    [fleetBContainerId, fleetBId]
+  );
+  assert.equal(fleetBAfterReroute.rows[0]?.reroute_terminal, null);
+  assert.equal(fleetBAfterReroute.rows[0]?.reroute_instructions, null);
+
+  const fleetBRerouteDeliveries = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM alert_deliveries
+     WHERE fleet_id = $1 AND alert_type = 'EMPTY_RETURN_REROUTE'`,
+    [fleetBId]
+  );
+  assert.equal(Number(fleetBRerouteDeliveries.rows[0].count), 0);
+
+  const fleetARerouteDeliveries = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM alert_deliveries
+     WHERE fleet_id = $1 AND alert_type = 'EMPTY_RETURN_REROUTE'`,
+    [fleetId]
+  );
+  assert.ok(Number(fleetARerouteDeliveries.rows[0].count) >= 1);
+
+  const fleetBInvoiceRes = await pool.query<{ id: string }>(
+    `INSERT INTO carrier_invoices (
+       fleet_id, container_id, invoice_number, billing_party, charge_type,
+       billed_amount_usd, invoice_issued_at, last_charge_incurred_at
+     ) VALUES ($1, $2, $3, 'CMA CGM America LLC', 'DETENTION_PER_DIEM', 250, NOW(), NOW())
+     RETURNING id`,
+    [fleetBId, fleetBContainerId, `INV-FLEET-B-${runId}`]
+  );
+  const objectsBeforeCrossFleetDispute = uploadedObjects.size;
+  const packetService = new OsraDisputePacketService(pool, storage);
+  await assert.rejects(
+    packetService.generatePacketForInvoice(fleetBInvoiceRes.rows[0].id, fleetId),
+    /not found/i
+  );
+  assert.equal(
+    uploadedObjects.size,
+    objectsBeforeCrossFleetDispute,
+    'cross-fleet dispute attempts must not write packet files'
+  );
+  const fleetBPacketCount = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM dispute_packets
+     WHERE fleet_id = $1 AND invoice_id = $2`,
+    [fleetBId, fleetBInvoiceRes.rows[0].id]
+  );
+  assert.equal(Number(fleetBPacketCount.rows[0].count), 0);
 
   const invUploadRes = await fetch(`${baseUrl}/api/documents/upload`, {
     method: 'POST',
