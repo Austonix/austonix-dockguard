@@ -498,6 +498,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
 
   await alertsQueue.add('empty-return-reroute', {
     kind: 'EMPTY_RETURN_REROUTE',
+    fleetId,
     terminal: 'Barbours Cut',
     carrier: 'CMA CGM',
     rerouteTerminal: 'Bayport Empty Yard',
