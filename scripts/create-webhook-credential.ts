@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import { createFleetWebhookCredential, WebhookPurpose } from '../src/middleware/auth';
+import { createFleetWebhookCredential, type WebhookPurpose } from '../src/middleware/auth';
 
 function option(name: string): string | undefined {
   const index = process.argv.indexOf(name);
