@@ -147,8 +147,9 @@ export function createWebhookAuthMiddleware(
       return;
     }
 
-    const client = await pool.connect();
+    let client: import('pg').PoolClient | undefined;
     try {
+      client = await pool.connect();
       await client.query('BEGIN');
 
       const credentialRes = await client.query<{
@@ -220,14 +221,14 @@ export function createWebhookAuthMiddleware(
       });
       next();
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      if (client) await client.query('ROLLBACK').catch(() => undefined);
       console.error(
         '[Webhook Auth Error]',
         error instanceof Error ? error.message : 'Webhook authentication failed'
       );
       res.status(503).json({ error: 'Webhook authentication service unavailable.' });
     } finally {
-      client.release();
+      client?.release();
     }
   };
 }
