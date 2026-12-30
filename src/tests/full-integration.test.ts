@@ -8,6 +8,7 @@ import IORedis from 'ioredis';
 import { createGateRouter } from '../routes/gate.routes';
 import { createIngestionRouter } from '../routes/ingestion.routes';
 import { createDashboardRouter } from '../routes/dashboard.routes';
+import { createAgentsRouter } from '../routes/agents.routes';
 import {
   createIngestionQueue,
   startDocumentIngestionWorker,
@@ -180,6 +181,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
   app.use('/', createGateRouter(pool));
   app.use('/', createIngestionRouter(pool, storage, ingestionQueue));
   app.use('/', createDashboardRouter(pool));
+  app.use('/', createAgentsRouter(pool, alertsQueue, disputeQueue));
 
   // Test-only identity echo to prove request body identity cannot override
   // the immutable server-resolved API-key context.
@@ -279,6 +281,59 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     actorId: `driver:${runId}`,
     actorRole: 'DRIVER',
   });
+
+  const unauthenticatedAgents = await fetch(`${baseUrl}/api/agents`);
+  assert.equal(unauthenticatedAgents.status, 401);
+
+  const driverAgents = await fetch(`${baseUrl}/api/agents`, {
+    headers: { Authorization: `Bearer ${driverCredential.rawKey}` },
+  });
+  assert.equal(driverAgents.status, 403);
+
+  const dispatcherAgents = await fetch(`${baseUrl}/api/agents`, {
+    headers: { Authorization: `Bearer ${dispatcherCredential.rawKey}` },
+  });
+  assert.equal(dispatcherAgents.status, 200);
+  const agentCatalog = await dispatcherAgents.json() as {
+    agents: Array<{ id: string; name: string; systemPrompt?: string; tools: Array<{ name: string }> }>;
+  };
+  assert.ok(agentCatalog.agents.length > 0);
+  assert.ok(agentCatalog.agents.every((agent) => agent.systemPrompt === undefined));
+  assert.ok(agentCatalog.agents.every((agent) =>
+    agent.tools.every((tool) => tool.name !== 'broadcast_empty_return_reroute')
+  ));
+
+  const closureProbe = `authz-disabled-${runId}`;
+  const closureCountBefore = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM terminal_return_closures
+     WHERE terminal = $1 AND carrier = 'TEST-CARRIER'`,
+    [closureProbe]
+  );
+  const disabledBroadcast = await fetch(
+    `${baseUrl}/api/agents/terminal-appointment-assistant/tools/broadcast_empty_return_reroute`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dispatcherCredential.rawKey}`,
+      },
+      body: JSON.stringify({
+        input: {
+          terminal: closureProbe,
+          carrier: 'TEST-CARRIER',
+          rerouteTerminal: 'TEST-DESTINATION',
+          rerouteInstructions: 'This action must not execute',
+        },
+      }),
+    }
+  );
+  assert.equal(disabledBroadcast.status, 409);
+  const closureCountAfter = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM terminal_return_closures
+     WHERE terminal = $1 AND carrier = 'TEST-CARRIER'`,
+    [closureProbe]
+  );
+  assert.equal(closureCountAfter.rows[0].count, closureCountBefore.rows[0].count);
   const expiredCredential = await createFleetApiKey(pool, {
     fleetId,
     actorId: `expired:${runId}`,
