@@ -310,6 +310,7 @@ test('Full DockGuard integration: Inbound Doc -> Gate Telemetry -> Alerts -> OSR
     'agents:execute',
     'dashboard:read',
     'documents:write',
+    'gate-passes:manage',
   ]);
 
   const credentialUse = await pool.query<{ last_used_at: Date | null }>(
